@@ -1,10 +1,10 @@
 # Repository working rules
 
-## PRレビュー
+## Pull request reviews
 
-- 実装担当は、自分が対応しているレビュー指摘を自己判断で `Resolved` にしない。操作できるのはリポジトリ所有者からそのスレッドを指定した明示依頼がある場合だけ。
-- CodeRabbitの初回自動レビューを優先し、依頼前に既存の実行状態を確認する。 [PRレビュー手順](docs/review_workflow.md)
-- 必須CI、承認、未解決スレッドなど、リポジトリのマージ条件を維持する。
+- Implementers must not mark a review finding they are addressing as `Resolved` on their own. Resolve it only if the repository owner explicitly asks you to close that specific thread.
+- Prefer the initial automatic CodeRabbit review and check its current status before requesting one. [PR review procedure](docs/review_workflow.md)
+- Preserve the repository's merge requirements, including required CI, approvals, and resolution of review threads.
 
 When a repository's documentation and its existing code disagree, follow the conventions used in the existing code, and in your final reply point out each inconsistency you found between the documentation and the code
 

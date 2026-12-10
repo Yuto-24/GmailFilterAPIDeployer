@@ -1,8 +1,8 @@
-# PRレビュー手順
+# Pull request review procedure
 
-## レビュースレッドの扱い
+## Handling review threads
 
-修正コミット・検証条件・結果・未確認事項を元のレビュー指摘へ返信する。回帰試験は修正前に失敗し、修正後に成功することを確認する。テストが成功しても、レビュー担当による指摘解決・PR承認・必須CIとは別に扱う。
+Reply in the original review thread with the fix commit, test conditions, results, and anything not verified. Confirm that a regression test fails before the fix and passes after it. Passing tests are not the same as the reviewer resolving a finding, approving the PR, or required CI passing.
 
 ## CodeRabbit review requests
 

@@ -2,9 +2,26 @@
 
 [Issue #39](https://github.com/Yuto-24/GmailFilterAPIDeployer/issues/39) の手動試験用です。保存済みの検索結果と Master XML を使います。認証、メール取得、配備、再分類、定期実行、外部モデルの呼び出しは CLI にありません。
 
-## 合成データで試す
+## Docker Compose で合成データを試す
 
-リポジトリのルートで Python 3.12 から実行します。入力は [合成データ8件](../tests/fixtures/weekly_audit/) だけです。出力先には新しいディレクトリを使います。
+リポジトリのルートで次のブロックを実行します。ホストへの Python のインストール、OAuth の準備、配備用コンテナの起動は不要です。初回ビルドにはベースイメージと依存パッケージの取得が必要です。
+
+監査用サービス `weekly-audit` は明示的に指定して起動します。実行時はネットワークを無効にし、[合成データ8件](../tests/fixtures/weekly_audit/) を読み取り専用で渡します。`local/` はマウントしません。
+
+```bash
+mkdir -p weekly-audit &&
+trial=$(mktemp -d "$PWD/weekly-audit/example.XXXXXXXX") &&
+docker compose run --rm --build -T -v "$trial:/out" weekly-audit \
+  --master /fixtures/master.xml --snapshot /fixtures/snapshot.json \
+  --protected-type Finance --proposals /fixtures/proposals.json --output /out/result &&
+docker compose run --rm -T -v "$trial:/out:ro" --entrypoint python weekly-audit \
+  /app/gmail_filter_deployer.py validate --base /fixtures/master.xml --target /out/result/candidate.xml &&
+printf '出力先 %s\n' "$trial/result"
+```
+
+実行ごとに新しい出力先を作り、監査後に候補 XML を読み取り専用で再検証します。出力先に書き込めない場合は、`LOCAL_UID` と `LOCAL_GID` をホストの `id -u` と `id -g` に合わせてください。監査だけを行う場合は `--proposals` と後続の `validate` を省きます。
+
+## Python 3.12 で直接試す場合
 
 ```bash
 fixtures=tests/fixtures/weekly_audit
@@ -14,6 +31,8 @@ out="$trial/result" &&
 python3 scripts/weekly_audit.py --master "$fixtures/master.xml" --snapshot "$fixtures/snapshot.json" --protected-type Finance --proposals "$fixtures/proposals.json" --output "$out" &&
 python3 gmail_filter_deployer.py validate --base "$fixtures/master.xml" --target "$out/candidate.xml"
 ```
+
+## 期待する結果
 
 `report.json` で通常受信4件、Inbox 4件、重複3件、通常受信の未ラベル2件を確認できます。通常受信の Type 漏れは `a, c, h`、Delete と NeedsReview の競合は `b` です。例の候補は `a` を根拠とする Type/News 1件です。検証結果は追加1、削除0、Delete と Trash の追加・削除はすべて0になります。
 

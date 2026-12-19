@@ -14,3 +14,13 @@ services:
     ports:
       - "127.0.0.1:8765:8765"
     restart: "no"
+
+  weekly-audit:
+    profiles: ["audit"]
+    build: .
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    entrypoint: ["python", "/app/scripts/weekly_audit.py"]
+    network_mode: none
+    read_only: true
+    volumes:
+      - ./tests/fixtures/weekly_audit:/fixtures:ro

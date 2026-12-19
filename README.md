@@ -59,20 +59,10 @@ docker compose build
 新しいMaster XMLを `local/masters/` に格納した後は、毎回以下のコマンドでフィルタの配備から過去メールの再分類までを一括で実行します。
 
 ```bash
-docker compose run --rm \
---service-ports deployer run \ # 初回OAuth用ポートを開放し、検証〜承認〜配備〜検証を一括実行
---reclassify-existing \ # フィルタ配備後に既存メールのユーザーラベルも自動で再分類
---skip-unknown-message-labels # ラベル一覧に存在しないIDを含むメールはエラー停止せず保留
+docker compose run --rm --service-ports deployer run --reclassify-existing --skip-unknown-message-labels
 ```
 
-*(※ シェルにそのまま貼り付ける場合は、`# ...` のコメント部分を除いて実行してください)*
-
-```bash
-docker compose run --rm \
---service-ports deployer run \
---reclassify-existing \
---skip-unknown-message-labels
-```
+`--service-ports` は初回OAuth用のポートを開放します。`--reclassify-existing` で配備後に既存メールのユーザーラベルを再分類し、`--skip-unknown-message-labels` でラベル一覧に存在しないIDを含むメールを保留します。
 
 通常は実行時間の上限を設けず、メール再分類の全工程完了を目指します。作業時間を区切って保留・再開したい場合だけ、上記コマンドの末尾に `--max-message-seconds 10800` を任意で追加してください。この時間上限は強制終了ではなく、計画作成や送信済みバッチの読戻しなど、安全な区切りまで処理が続く場合があります。
 

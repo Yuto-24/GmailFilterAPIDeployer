@@ -61,6 +61,27 @@ class WeeklyAuditTests(unittest.TestCase):
         self.assertEqual(periods["month"]["normal"]["type_gaps"], ["a", "c"])
         self.assertEqual(periods["week"]["trash"]["count"], 2)
 
+    def test_independent_sample_limits_survive_union_and_offline_replay(self):
+        # Inbox includes older mail outside the first page set for normal mail.
+        normal = [f"test-{i}" for i in range(1000)]
+        inbox = [f"test-{i}" for i in range(800, 3800)]
+        inbox_set = set(inbox)
+        self.snapshot["messages"] = [
+            {"id": mid, "system": ["INBOX"] if mid in inbox_set else [], "user": []}
+            for mid in sorted(set(normal) | inbox_set)
+        ]
+        self.snapshot["periods"] = {"normal_sample": normal, "inbox_sample": inbox}
+        self.snapshot["query_hits"] = {q: [] for q in self.snapshot["query_hits"]}
+        path = self.root / "snapshot.json"
+        d.save_json(path, self.snapshot)
+        report = audit.run(self.master, path, self.out, set())
+        self.assertEqual(report["messages"], 3800)
+        self.assertEqual(report["periods"]["normal_sample"]["normal"]["count"], 1000)
+        self.assertEqual(report["periods"]["normal_sample"]["normal_inbox_overlap"], 200)
+        self.assertEqual(report["periods"]["inbox_sample"]["inbox"]["count"], 3000)
+        self.assertEqual(report["all"]["normal"]["count"], 3800)
+        self.assertFalse((self.out / "candidate.xml").exists())
+
     def test_delete_fallback_union_exclusion_and_uncovered_trash(self):
         report = self.report()
         self.assertEqual(list(report["delete_matches"].values()), [["b", "c", "d"]])

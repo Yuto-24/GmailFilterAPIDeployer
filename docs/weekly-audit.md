@@ -53,4 +53,35 @@ python3 gmail_filter_deployer.py validate --base "$fixtures/master.xml" --target
 
 元の全ルールを保持し、追加後の XML を既存のコンパイラで比較します。明示した追加以外の差分、重複、上限超過があれば候補を公開しません。新しい条件を自動推測したり、既存 Delete の条件を広げたりする機能はありません。
 
-読み取り処理 `capture` は呼び出し側が渡す読取クライアント、対象範囲、期間検索式を使います。ページングと最小メタデータ取得、履歴・ラベル定義の変化時の停止を合成クライアントで試験しています。実アカウントでの取得、期間・件数の運用条件、定期実行は未検証です。
+読み取り処理 `capture` は呼び出し側が渡す読取クライアント、対象範囲、期間検索式を使います。ページングと最小メタデータ取得、履歴・ラベル定義の変化時の停止を合成クライアントで試験しています。この関数は単一の検索範囲を扱います。複数の標本の取得やスケジュール登録は行いません。
+
+## 週次実行前の手動確認（スケジュール未登録）
+
+### 入力を確認する
+
+1. 配備履歴の Master ハッシュと対象 XML を照合し、同じアカウントの現行フィルタを既存のコンパイル・正規化方式で比較します。差分があれば、その XML を現行の正本として扱わずに原因を確認します。
+2. 通常受信の最新1,000件と Inbox の最新3,000件は別々に取得し、各上限を適用してから重複を除きます。各標本の所属を `periods.normal_sample` と `periods.inbox_sample` に残します。全体の `all.normal` には Inbox から取得した古いメールも入るため、標本別の集計には `periods.normal_sample.normal` と `periods.inbox_sample.inbox` を使います。
+3. 期間別の Inbox は Inbox 標本との共通部分を使います。Trash と既存 Delete 条件の照合は別に行い、標本内の結果をメールボックス全体の件数として扱わないでください。処理中に履歴、ラベル定義、Master が変わった場合は同一時点の結果として採用しません。
+4. 手動監査での照合に必要な ID は、端末内で `messages`、`periods`、`query_hits` に共通の連番に置き換えられます。本文、件名、送信者、認証値は入力に不要です。Master や検索式自体にも個人情報が含まれ得るため、入力・結果を PR や実行ログに貼らないでください。
+
+### オフラインの集計だけを1回試す
+
+上の手順でビルドしたイメージを使います。以下は合成データの例です。既に照合した入力を使う場合は、冒頭の2変数にそれぞれのファイルの絶対パスを指定します。ディレクトリ全体や認証ファイルは渡しません。
+
+```bash
+master="$PWD/tests/fixtures/weekly_audit/master.xml"
+snapshot="$PWD/tests/fixtures/weekly_audit/snapshot.json"
+test -f "$master" && test -f "$snapshot" &&
+mkdir -p weekly-audit &&
+trial=$(mktemp -d "$PWD/weekly-audit/check.XXXXXXXX") &&
+docker compose run --rm -T --no-deps --pull never \
+  -v "$master:/input/master.xml:ro" -v "$snapshot:/input/snapshot.json:ro" \
+  -v "$trial:/out" weekly-audit \
+  --master /input/master.xml --snapshot /input/snapshot.json --output /out/result &&
+test -s "$trial/result/report.json" && test ! -e "$trial/result/candidate.xml" &&
+printf '監査レポート %s\n' "$trial/result/report.json"
+```
+
+### 週次化の設定案
+
+週に1回、当該週の照合済み入力を用意できた場合に限り、上記の集計処理を実行する案です。固定ファイルを毎週再集計しても新しい監査にはなりません。実行曜日・時刻、保護対象の Type、入力を更新する経路は運用前に確認します。現在はスケジューラ、通知、配備、メール変更のいずれも起動しません。

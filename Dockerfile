@@ -13,6 +13,7 @@ RUN pip install --no-cache-dir -r /app/requirements.txt \
 COPY gmail_filter_deployer.py /app/gmail_filter_deployer.py
 COPY gmail_filter_deferred.py /app/gmail_filter_deferred.py
 COPY gmail_message_reclassifier.py /app/gmail_message_reclassifier.py
+COPY scripts/weekly_audit.py /app/scripts/weekly_audit.py
 USER app
 
 ENTRYPOINT ["python", "/app/gmail_filter_deployer.py"]

@@ -1,0 +1,100 @@
+{
+  "master_sha256": "728ebe1e517d4e824f0b6760907c014c0f3b9dbaf6adf2616f1e0a5ca2bd641b",
+  "messages": [
+    {
+      "id": "a",
+      "system": [
+        "INBOX",
+        "UNREAD"
+      ],
+      "user": [
+        "Service/Example"
+      ]
+    },
+    {
+      "id": "b",
+      "system": [
+        "INBOX"
+      ],
+      "user": [
+        "Action/Delete",
+        "Action/NeedsReview",
+        "Type/Finance/Receipt"
+      ]
+    },
+    {
+      "id": "c",
+      "system": [],
+      "user": []
+    },
+    {
+      "id": "d",
+      "system": [
+        "TRASH"
+      ],
+      "user": []
+    },
+    {
+      "id": "e",
+      "system": [
+        "TRASH"
+      ],
+      "user": []
+    },
+    {
+      "id": "f",
+      "system": [
+        "SENT",
+        "INBOX"
+      ],
+      "user": []
+    },
+    {
+      "id": "g",
+      "system": [
+        "SPAM"
+      ],
+      "user": []
+    },
+    {
+      "id": "h",
+      "system": [
+        "INBOX"
+      ],
+      "user": []
+    }
+  ],
+  "periods": {
+    "month": [
+      "a",
+      "b",
+      "c",
+      "d",
+      "e",
+      "f"
+    ],
+    "week": [
+      "b",
+      "c",
+      "d",
+      "e"
+    ]
+  },
+  "query_hits": {
+    "from:ads@example.invalid": [
+      "b",
+      "c",
+      "d"
+    ],
+    "from:news@example.invalid": [
+      "a"
+    ],
+    "from:sale@example.invalid": [
+      "d",
+      "e"
+    ],
+    "subject:invoice": [
+      "e"
+    ]
+  }
+}

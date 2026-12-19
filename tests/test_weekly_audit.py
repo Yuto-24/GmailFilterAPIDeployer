@@ -175,14 +175,58 @@ class WeeklyAuditTests(unittest.TestCase):
             self.generate()
         self.assertFalse(self.out.exists())
 
+    def test_unrelated_local_ancestor_allows_weekly_audit_output(self):
+        checkout = self.root / "work" / "local" / "checkout"
+        self.out = checkout / "weekly-audit" / "result"
+        self.generate()
+        self.assertEqual(audit.load(self.out / "report.json")["messages"], 8)
+        self.assertTrue((self.out / "candidate.xml").is_file())
+
+    def test_repo_local_is_protected_with_a_fixture_master(self):
+        repo = self.root / "checkout"
+        repo.mkdir()
+        state = self.root / "state"
+        state.mkdir()
+        (repo / "local").symlink_to(state)
+        masters = self.root / "external-masters"
+        masters.mkdir()
+        (state / "masters").symlink_to(masters)
+        self.master = FIXTURES / "master.xml"
+        with patch.object(audit, "ROOT", repo):
+            for parent in (repo / "local", state, state / "masters", masters):
+                with self.subTest(parent=parent):
+                    self.out = parent / "new"
+                    with self.assertRaises(d.DeploymentError):
+                        self.generate()
+                    self.assertFalse(self.out.exists())
+
+    def test_master_link_directly_in_local_keeps_its_parent_protected(self):
+        self.master = self.local / "target.xml"
+        self.master.symlink_to(FIXTURES / "master.xml")
+        self.out = self.local / "new"
+        with self.assertRaises(d.DeploymentError):
+            self.generate()
+        self.assertFalse(self.out.exists())
+
     def test_local_paths_aliases_and_existing_outputs_are_rejected(self):
         alias = self.root / "alias"
         alias.symlink_to(self.master.parent)
-        for parent in (self.local, self.master.parent, alias):
-            self.out = parent / "new"
-            with self.assertRaises(d.DeploymentError):
-                self.generate()
-            self.assertFalse(self.out.exists())
+        outbound = self.master.parent / "outbound"
+        outbound.symlink_to(self.root)
+        master_alias = self.root / "master.xml"
+        master_alias.symlink_to(self.master)
+        self.master = master_alias
+        for parent in (self.local, self.local / "masters", alias, outbound, alias / "outbound"):
+            with self.subTest(parent=parent):
+                self.out = parent / "new"
+                with self.assertRaises(d.DeploymentError):
+                    self.generate()
+                self.assertFalse(self.out.exists())
+        self.out = self.root / "broken"
+        self.out.symlink_to(self.root / "missing")
+        with self.assertRaises(d.DeploymentError):
+            self.generate()
+        self.assertTrue(self.out.is_symlink())
         self.out = self.root / "prior"
         self.out.mkdir()
         (self.out / "candidate.xml").write_text("prior")

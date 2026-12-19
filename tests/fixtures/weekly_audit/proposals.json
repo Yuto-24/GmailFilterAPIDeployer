@@ -1,0 +1,11 @@
+[
+  {
+    "evidence_ids": [
+      "a"
+    ],
+    "properties": {
+      "from": "news@example.invalid",
+      "label": "Type/News"
+    }
+  }
+]

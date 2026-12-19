@@ -12,3 +12,6 @@ examples/mailFilters_*.xml
 __pycache__/
 .pytest_cache/
 *.pyc
+
+# Offline audit inputs, reports and candidates
+/weekly-audit/

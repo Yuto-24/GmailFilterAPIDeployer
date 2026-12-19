@@ -13,5 +13,6 @@ Entries below are supported by repository regression tests; recheck their scope 
 | --- | --- | --- | --- |
 | [message-planning-consistency](entries/message-planning-consistency.md) | Interrupted planning, history intervals, query caches and counts | verified | 2026-11-18; PR #30 and checkpoint regression tests |
 | [message-reconciliation-checkpoint](entries/message-reconciliation-checkpoint.md) | Fixed-plan reconciliation resume, history invalidation and pending-write durability | verified | 2026-11-28; Issues #31 and #35, checkpoint and system drift regressions |
+| [offline-test-log-directory](entries/offline-test-log-directory.md) | Offline Docker suite, read-only filesystem and CLI exit 3 | verified | 2026-12-19; Issue #39 and batch argument regression |
 
 Use [TEMPLATE.md](TEMPLATE.md); keep details in their canonical document and link here. Do not turn this index into a transcript or broad file inventory.

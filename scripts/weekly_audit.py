@@ -189,10 +189,37 @@ def load(path):
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
 
 
+def master_locations(master):
+    # resolve() alone skips local/masters when both the file and directory are links.
+    path = master.absolute()
+    yield path
+    current = Path(path.anchor)
+    pending = list(reversed(path.parts[1:]))
+    links = 0
+    while pending:
+        part = pending.pop()
+        if part == "..":
+            current = current.parent
+            yield current.joinpath(*reversed(pending))
+            continue
+        entry = current / part
+        if entry.is_symlink():
+            links += 1
+            # Bound traversal even if a link changes after reading the Master.
+            d.demand(links <= 40, "Masterのリンクが多すぎます")
+            target = current / entry.readlink()
+            yield target.joinpath(*reversed(pending))
+            current = Path(target.anchor)
+            pending.extend(reversed(target.parts[1:]))
+        else:
+            current = entry
+    yield master.resolve()
+
+
 def check_output(master, output):
     """Protect the deployer's local tree and both Master locations used by select_master."""
     local_dirs = {ROOT / "local"}
-    for path in (master.absolute(), master.resolve()):
+    for path in master_locations(master):
         parent = path.parent
         if parent.name == "masters":
             parent = parent.parent

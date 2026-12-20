@@ -200,6 +200,24 @@ class WeeklyAuditTests(unittest.TestCase):
                         self.generate()
                     self.assertFalse(self.out.exists())
 
+    def test_intermediate_local_before_redirected_masters_is_protected(self):
+        masters = self.master.parent
+        masters.rename(self.root / "external-masters")
+        masters.symlink_to("../external-masters")
+        alias = self.root / "master.xml"
+        alias.symlink_to(self.master.relative_to(self.root))
+        chain = self.root / "chain.xml"
+        chain.symlink_to(alias)
+        directory = self.root / "directory"
+        directory.symlink_to("local/masters")
+        for index, source in enumerate((self.master, alias, chain, directory / self.master.name)):
+            with self.subTest(source=source):
+                self.master = source
+                self.out = self.local / f"new-{index}"
+                with self.assertRaisesRegex(d.DeploymentError, "監査出力はlocalの外"):
+                    self.generate()
+                self.assertFalse(self.out.exists())
+
     def test_master_link_directly_in_local_keeps_its_parent_protected(self):
         self.master = self.local / "target.xml"
         self.master.symlink_to(FIXTURES / "master.xml")

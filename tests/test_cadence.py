@@ -1,5 +1,5 @@
 """Synthetic network budgets, durable windows, and restart/error boundaries."""
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr
 from copy import deepcopy
 from io import StringIO
 import json
@@ -106,6 +106,52 @@ class CadenceTests(unittest.TestCase):
             # Every api_fetch is one labels.list plus one filters.list.
             totals.append((len(self.writes), 2 * len(self.reads)))
         self.assertEqual(totals, [(88, 178), (88, 6)])
+
+    def test_run_reports_serial_failure_and_resumes_after_27_deletes(self):
+        self.configure(removes=115)
+        pending = self.local / 'run_pending.json'
+        d.save_json(pending, self.plan)
+        original = pending.read_bytes()
+        journal = self.local / 'logs' / (self.plan['approval_digest'] + '.json')
+        deleted = []
+        delete = FakeFilters.delete
+
+        def failing(fake, **kwargs):
+            def send():
+                deleted.append(kwargs['id'])
+                if 28 <= len(deleted) <= 30:
+                    error = ApiError(500)
+                    error.content = b'{"error":{"message":"private","errors":[{"reason":"backendError"}]}}'
+                    raise error
+                return delete(fake, **kwargs).execute()
+            return Req(send)
+
+        argv = ['run', '--local-dir', str(self.local), '--expected-email', self.plan['account']]
+        with patch.object(d, 'get_client', return_value=(self.client, object())), \
+             patch.object(d, 'account_email', return_value=self.plan['account']), \
+             patch.object(d, 'confirm_interactive', return_value=True), \
+             patch.object(FakeFilters, 'delete', failing), redirect_stderr(self.output):
+            self.assertEqual(d.main(argv), 2)
+            self.assertEqual(pending.read_bytes(), original)
+            state = json.loads(journal.read_text())
+            self.assertEqual(state['completed_remove'], 27)
+            self.assertEqual(len(deleted), 30)
+            self.assertEqual(len(set(deleted[27:])), 1)
+            self.assertEqual(d.main(argv), 0)
+        self.assertTrue(json.loads(journal.read_text())['verified'])
+        self.assertFalse(pending.exists())
+        self.assertEqual(deleted[30], deleted[27])
+        self.assertEqual(len(set(deleted[:27] + deleted[30:])), 115)
+        self.assertEqual(len(deleted), 118)
+        stop = next(line for line in self.output.getvalue().splitlines() if 'STOP:' in line)
+        for token in ('filters.delete [28/115]', 'HTTP 500', 'ApiError', 'backendError', '3/3', '同じMaster'):
+            self.assertIn(token, stop)
+        self.assertNotIn('private', self.output.getvalue())
+        errors = [e for e in state['events'] if e['kind'] == 'api_error']
+        self.assertEqual([e['attempt'] for e in errors], [1, 2, 3])
+        for event in errors:
+            self.assertEqual(event['exception_type'], 'ApiError')
+            self.assertEqual(event['reasons'], ['backendError'])
 
     def test_controlled_clock_comparison_preserves_mutations_and_target(self):
         """Measure both reconciliation intervals under identical synthetic API delays."""

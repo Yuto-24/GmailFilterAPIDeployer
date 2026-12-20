@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import gmail_filter_deployer as d
 from test_deployer import BASE, TARGET, FakeClient, FakeFilters, FakeLabels, Req, write_xml
@@ -279,6 +279,23 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(len(calls), len(self.plan["add"]))
         self.assertEqual(self.events("api_error")[0]["error"], "TimeoutError")
         self.assert_complete()
+
+    def test_serial_stop_distinguishes_write_and_read_failure(self):
+        with self.assertRaisesRegex(d.DeploymentError, "1/3.*HTTP 500.*backendError.*HTTP 503.*変更結果が不明"):
+            d.recover_mutation("delete", Mock(side_effect=ApiError()), Mock(side_effect=ApiError(503)), Mock())
+
+    def test_serial_diagnostics_exclude_free_text_and_tolerate_invalid_json(self):
+        for body in (b'broken', b'[' * 16000, b'{"error":{"errors":[{"reason":"private@example.invalid"}]}}'):
+            with self.subTest(body_length=len(body)):
+                error = ApiError(429)
+                error.content = body
+                events = []
+                with self.assertRaises(d.DeploymentError) as stop:
+                    d.recover_mutation("delete", Mock(side_effect=error),
+                                       lambda: (False, None), events.append)
+                self.assertIn("HTTP 429", str(stop.exception))
+                self.assertNotIn("private", str(stop.exception))
+                self.assertEqual([e["reasons"] for e in events if e["kind"] == "api_error"], [[], [], []])
 
     def test_permanent_write_error_is_not_retried(self):
         calls = self.fail_first(FakeFilters, "delete", error=ApiError(403, "domainPolicy"))

@@ -297,11 +297,20 @@ def recover_mutation(label: str, call, reconcile, record, *, verbose=False):
             if not transient_api_error(exc):
                 raise
             details = {"attempt": attempt + 1, "error": api_error_code(exc)}
-            record({"kind": "api_error", **details})
+            try:
+                errors = api_error_details(exc).get("errors", [])
+            except RecursionError:
+                errors = []  # Diagnostic parsing must not prevent reconciliation.
+            # Only surface bounded reason identifiers, never Google messages or headers.
+            reasons = list(dict.fromkeys(row["reason"] for row in errors
+                                         if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", row.get("reason", ""))))
+            record({"kind": "api_error", **details, "exception_type": type(exc).__name__, "reasons": reasons})
+            codes = dict.fromkeys([details["error"], type(exc).__name__, *reasons])
+            diagnostic = f"試行 {attempt + 1}/{len(API_RETRY_DELAYS_SECONDS) + 1}（{' / '.join(codes)}）"
             for after_wait in (False, True):
                 if after_wait:
                     if attempt == len(API_RETRY_DELAYS_SECONDS):
-                        raise DeploymentError(f"{label}: 一時障害の再試行上限に到達。"
+                        raise DeploymentError(f"{label}: {diagnostic} 一時障害の再試行上限に到達。"
                                               + RECOVERY_STOP) from exc
                     retry_wait(label, attempt, exc, verbose)
                 try:
@@ -309,7 +318,8 @@ def recover_mutation(label: str, call, reconcile, record, *, verbose=False):
                 except Exception as read_exc:
                     record({"kind": "reconciliation_failed", **details,
                             "read_error": api_error_code(read_exc)})
-                    raise DeploymentError(f"{label}: 変更結果が不明、または外部変更を検出。"
+                    raise DeploymentError(f"{label}: {diagnostic} 照合失敗（{api_error_code(read_exc)}）。"
+                                          "変更結果が不明、または外部変更を検出。"
                                           + RECOVERY_STOP) from read_exc
                 if applied:
                     record({"kind": "reconciled_after_error", **details})

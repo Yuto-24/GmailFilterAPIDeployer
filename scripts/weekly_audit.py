@@ -11,7 +11,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 import gmail_filter_deployer as d
 import gmail_message_reclassifier as messages
 
@@ -188,6 +189,63 @@ def load(path):
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
 
 
+def path_locations(path):
+    # Keep the remaining suffix at each hop, including links to directories.
+    path = path.absolute()
+    yield path
+    current = Path(path.anchor)
+    pending = list(reversed(path.parts[1:]))
+    links = 0
+    while pending:
+        part = pending.pop()
+        if part == "..":
+            current = current.parent
+            yield current.joinpath(*reversed(pending))
+            continue
+        entry = current / part
+        if entry.is_symlink():
+            links += 1
+            # Bound traversal even if a link changes after reading the Master.
+            d.demand(links <= 40, "パスのリンクが多すぎます")
+            target = current / entry.readlink()
+            yield target.joinpath(*reversed(pending))
+            current = Path(target.anchor)
+            pending.extend(reversed(target.parts[1:]))
+        else:
+            current = entry
+    yield path.resolve()
+
+
+def check_output(master, output):
+    """Protect the deployer's local tree and both Master locations used by select_master."""
+    local_dirs = {ROOT / "local"}
+    previous = None
+    for path in path_locations(master):
+        # A link below local can leave it before the Master is reached.
+        # An outer local containing the checkout is not its deployment tree.
+        if previous is not None:
+            for ancestor in previous.parents:
+                if ancestor.name != "local" or ROOT.is_relative_to(ancestor):
+                    continue
+                if not path.is_relative_to(ancestor):
+                    local_dirs.add(ancestor)
+        previous = path
+        parent = path.parent
+        if parent.name == "masters":
+            parent = parent.parent
+        if parent.name == "local":
+            local_dirs.add(parent)
+    roots = local_dirs | {path.resolve() for local in local_dirs for path in (local, local / "masters")}
+
+    def inside_local(path):
+        return any(path.is_relative_to(root) for root in roots)
+
+    # An alias can enter local before a later link takes the output back outside.
+    d.demand(not output.is_symlink() and not any(inside_local(p) for p in path_locations(output)),
+             "監査出力はlocalの外に置いてください")
+    d.demand(not output.exists(), "出力先は新規ディレクトリを指定してください")
+
+
 def run(master, snapshot_path, output, protected, proposal_path=None):
     snapshot = load(snapshot_path)
     d.demand(isinstance(snapshot, dict), "スナップショットが不正です")
@@ -196,10 +254,7 @@ def run(master, snapshot_path, output, protected, proposal_path=None):
     rules = d.compile_xml(master)
     proposals = load(proposal_path) if proposal_path else []
     report, additions = audit(snapshot, rules, protected, proposals)
-    d.demand("local" not in output.absolute().parts and "local" not in output.resolve().parts
-             and not output.is_symlink(),
-             "監査出力はlocalの外に置いてください")
-    d.demand(not output.exists(), "出力先は新規ディレクトリを指定してください")
+    check_output(master, output)
     output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as tmp:
         candidate = Path(tmp) / "candidate.xml"

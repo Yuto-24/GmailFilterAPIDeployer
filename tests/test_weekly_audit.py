@@ -177,10 +177,41 @@ class WeeklyAuditTests(unittest.TestCase):
 
     def test_unrelated_local_ancestor_allows_weekly_audit_output(self):
         checkout = self.root / "work" / "local" / "checkout"
+        checkout.mkdir(parents=True)
+        self.master = checkout / "master.xml"
+        self.master.symlink_to(FIXTURES / "master.xml")
         self.out = checkout / "weekly-audit" / "result"
-        self.generate()
+        with patch.object(audit, "ROOT", checkout):
+            self.generate()
         self.assertEqual(audit.load(self.out / "report.json")["messages"], 8)
         self.assertTrue((self.out / "candidate.xml").is_file())
+
+    def test_master_alias_through_local_subdirectory_protects_local(self):
+        external = self.root / "external"
+        self.master.parent.rename(external)
+        (self.local / "l").symlink_to(external)
+        alias = self.root / "master.xml"
+        alias.symlink_to(Path("local/l") / self.master.name)
+        self.master = alias
+        self.out = self.local / "new"
+        with self.assertRaisesRegex(d.DeploymentError, "監査出力はlocalの外"):
+            self.generate()
+        self.assertFalse(self.out.exists())
+
+    def test_output_alias_cannot_cross_local_on_the_way_to_a_safe_directory(self):
+        checkout = self.root / "workspace" / "local" / "checkout"
+        checkout.mkdir(parents=True)
+        outbound = self.master.parent / "outbound"
+        outbound.symlink_to(checkout)
+        alias = self.root / "alias"
+        alias.symlink_to(outbound)
+        self.out = alias / "new"
+        with self.assertRaisesRegex(d.DeploymentError, "監査出力はlocalの外"):
+            self.generate()
+        self.assertFalse((checkout / "new").exists())
+        self.out = checkout / "new"
+        self.generate()
+        self.assertTrue((self.out / "report.json").is_file())
 
     def test_repo_local_is_protected_with_a_fixture_master(self):
         repo = self.root / "checkout"

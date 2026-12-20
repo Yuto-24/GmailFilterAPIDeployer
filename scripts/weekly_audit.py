@@ -189,9 +189,9 @@ def load(path):
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
 
 
-def master_locations(master):
-    # resolve() alone skips local/masters when both the file and directory are links.
-    path = master.absolute()
+def path_locations(path):
+    # Keep the remaining suffix at each hop, including links to directories.
+    path = path.absolute()
     yield path
     current = Path(path.anchor)
     pending = list(reversed(path.parts[1:]))
@@ -206,20 +206,30 @@ def master_locations(master):
         if entry.is_symlink():
             links += 1
             # Bound traversal even if a link changes after reading the Master.
-            d.demand(links <= 40, "Masterのリンクが多すぎます")
+            d.demand(links <= 40, "パスのリンクが多すぎます")
             target = current / entry.readlink()
             yield target.joinpath(*reversed(pending))
             current = Path(target.anchor)
             pending.extend(reversed(target.parts[1:]))
         else:
             current = entry
-    yield master.resolve()
+    yield path.resolve()
 
 
 def check_output(master, output):
     """Protect the deployer's local tree and both Master locations used by select_master."""
     local_dirs = {ROOT / "local"}
-    for path in master_locations(master):
+    previous = None
+    for path in path_locations(master):
+        # A link below local can leave it before the Master is reached.
+        # An outer local containing the checkout is not its deployment tree.
+        if previous is not None:
+            for ancestor in previous.parents:
+                if ancestor.name != "local" or ROOT.is_relative_to(ancestor):
+                    continue
+                if not path.is_relative_to(ancestor):
+                    local_dirs.add(ancestor)
+        previous = path
         parent = path.parent
         if parent.name == "masters":
             parent = parent.parent
@@ -231,9 +241,7 @@ def check_output(master, output):
         return any(path.is_relative_to(root) for root in roots)
 
     # An alias can enter local before a later link takes the output back outside.
-    absolute = output.absolute()
-    d.demand(not output.is_symlink() and not inside_local(absolute)
-             and not any(inside_local(p.resolve()) for p in (absolute, *absolute.parents)),
+    d.demand(not output.is_symlink() and not any(inside_local(p) for p in path_locations(output)),
              "監査出力はlocalの外に置いてください")
     d.demand(not output.exists(), "出力先は新規ディレクトリを指定してください")
 

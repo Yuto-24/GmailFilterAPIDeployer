@@ -1,6 +1,6 @@
-# 週次フィルタ監査のオフライン試験
+# 週次フィルタ監査
 
-[Issue #39](https://github.com/Yuto-24/GmailFilterAPIDeployer/issues/39) の手動試験用です。保存済みの検索結果と Master XML を使います。認証、メール取得、配備、再分類、定期実行、外部モデルの呼び出しは CLI にありません。
+[Issue #39](https://github.com/Yuto-24/GmailFilterAPIDeployer/issues/39) の手動試験用です。合成データの試験にはオフライン専用の `scripts/weekly_audit.py` を使います。実アカウントの手動監査は後半の「実 Gmail を読み取り専用で1回監査する」を参照してください。
 
 ## Docker Compose で合成データを試す
 
@@ -82,6 +82,40 @@ test -s "$trial/result/report.json" && test ! -e "$trial/result/candidate.xml" &
 printf '監査レポート %s\n' "$trial/result/report.json"
 ```
 
+### 実 Gmail を読み取り専用で1回監査する
+
+`scripts/live_weekly_audit.py` は毎回 Gmail API から入力を取り直し、同じオフライン集計関数をメモリ上で実行します。標準出力は件数の JSON のみです。スナップショット、検索式、候補 XML、更新した認証値をファイルに保存しません。配備や再分類、メールの変更、モデル呼び出しは行いません。既存の `message_token.json` 自体には変更権限があります。監査のコードが使う Gmail API はプロフィール取得とフィルタ・ラベル・メッセージ ID の一覧取得だけです。
+
+以下は Linux と GNU date での手動試験例です。リポジトリのルートで `MASTER` に配備済み XML の絶対パスを指定してください。`local/run_plan.json` のアカウント・対象ハッシュ、`.env` の `GMAIL_EXPECTED_EMAIL`、認証アカウント、現行フィルタの意味が一致する必要があります。監査だけを実行するコンテナには3ファイルを読み取り専用で渡します。
+
+```bash
+docker build -t gmail-audit:local .
+```
+
+次のブロックは実行時点から期間を計算します。例では Trash は前週（月曜始まり、JST）、Inbox は直近30日と年初から実行時点までです。期間は Gmail の `after:` と `before:` に渡す Unix 秒です。運用の既定値はありません。
+
+```bash
+(
+  set -eu
+  export TZ=Asia/Tokyo
+  now=$(date +%s)
+  today=$(date -d "@$now" +%F)
+  weekday=$(date -d "@$now" +%u)
+  monday=$(date -d "$today $((weekday - 1)) days ago" +%s)
+  year=$(date -d "@$now" +%Y)
+  start=$(date -d "$year-01-01" +%s)
+  MASTER="${MASTER:?}" scripts/run_weekly_audit.sh \
+    --trash-window "$((monday - 7*86400))" "$monday" \
+    --inbox-window "$((now - 30*86400))" "$now" --inbox-window "$start" "$now"
+)
+```
+
+- `normal` と `inbox` は独立した標本です。`sample_overlap` は両標本の共通件数、`inbox_periods` は指定順に各期間と Inbox 標本が重なる件数・所見です。保護対象を判定するときだけ `--protected-type` を指定します。未指定時は保護 Type との競合件数を省きます。
+- `trash`、`trash_missing_delete`（条件一致・ラベルなし）、`uncovered_trash`（条件一致もラベルもなし）は指定期間の Trash が対象です。
+- `delete_label` と `delete_conflicts` は標本外を含む全 Action/Delete、`delete_non_trash` はそのうち Trash 外の件数です。`delete_matches` は全既存 Delete 条件の一致集合の和集合、`delete_missing_trash` と `delete_missing_non_trash` はそのうちラベルがない件数です。個別の検索を既存の再分類と同じ方式で合成します。ラベルがなくても条件で照合でき、既存 Delete の意味は変わりません。
+- 各ラベルの ID 一覧をページ末尾まで取得し、対象との共通部分からラベル所属を復元します。通常受信・Inbox の上限は API の総呼び出し数を制限しません。ラベル数、条件数、ページ数に応じて取得時間が延びます。検索インデックスの遅延は検出できません。
+- 取得後に現行フィルタ、ラベル、履歴、Master、配備記録を再確認します。単一ファイルのマウントはホストのファイル置換に追随しないため、起動スクリプトはホスト上でも実行前後の Master と配備記録のハッシュを照合してから結果を表示します。時刻などで変わり得る Delete の検索式は標本外も含めて再照合します。不一致や通信エラーで完了できなければ件数を出さず非ゼロで終了します。途中結果は使わず、入力と状態を確認して最初からやり直してください。
+
 ### 週次化の設定案
 
-週に1回、当該週の照合済み入力を用意できた場合に限り、上記の集計処理を実行する案です。固定ファイルを毎週再集計しても新しい監査にはなりません。実行曜日・時刻、保護対象の Type、入力を更新する経路は運用前に確認します。現在はスケジューラ、通知、配備、メール変更のいずれも起動しません。
+上のブロックを週1回起動すれば、毎回新しい標本と期間で照合できます。実行曜日・時刻、対象期間、保護 Type、入力経路、集計結果の保存方法は運用前に確認します。登録済みのジョブや通知設定を変更する処理は含みません。

@@ -1,0 +1,178 @@
+"""Compose-only Monday audit. No interactive authentication or mailbox writes."""
+from __future__ import annotations
+
+import argparse
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta
+import logging
+import os
+from pathlib import Path
+import re
+import signal
+import sys
+import time
+
+import gmail_filter_deployer as d
+from scripts import audit_proposals, audit_schedule as schedule, live_weekly_audit as live
+from scripts import weekly_audit as audit
+
+INPUT = Path("/input")
+SETTINGS = Path("/settings")
+STATE = Path("/state")
+
+
+def read_sets(api, keys):
+    """Batch only messages.list GETs. Check pages and all subresponses."""
+    output = {key: set() for key in keys}
+    pending = [(key, None) for key in output]
+    seen = set()
+    while pending:
+        chunk, pending = pending[:15], pending[15:]
+        replies = {}
+
+        def receive(index, data, error):
+            if error:
+                raise error
+            d.demand(index not in replies, "重複した応答です")
+            replies[index] = data
+
+        batch = api.client.new_batch_http_request(callback=receive)
+        for index, (key, token) in enumerate(chunk):
+            d.demand((key, token) not in seen, "ページが循環しています")
+            seen.add((key, token))
+            query, label = key
+            args = dict(userId="me", includeSpamTrash=True, maxResults=500,
+                        fields="messages(id),nextPageToken")
+            if query is not None:
+                args["q"] = query
+            if label is not None:
+                args["labelIds"] = [label]
+            if token:
+                args["pageToken"] = token
+            request = api.client.users().messages().list(**args)
+            d.demand(request.method == "GET", "読取専用です")
+            batch.add(request, request_id=str(index))
+        started = time.monotonic()
+        batch.execute()
+        time.sleep(max(0, 0.8 - (time.monotonic() - started)))
+        d.demand(len(replies) == len(chunk), "応答不足です")
+        for index, (key, _) in enumerate(chunk):
+            page = replies[str(index)]
+            ids = audit.strings([row["id"] for row in page.get("messages", [])])
+            d.demand(not ids & output[key], "ページ間で重複しています")
+            output[key].update(ids)
+            if page.get("nextPageToken"):
+                pending.append((key, page["nextPageToken"]))
+    return output
+
+
+def report(week, now, counts, proposals):
+    def line(title, group):
+        return (f"{title} {group['count']}件 ／ Typeなし {group['type_gaps']}件"
+                f" ／ 未ラベル {group['unlabeled']}件")
+
+    month, year = counts["inbox_periods"]
+    lines = [
+        f"Gmail 週次監査 {week} 取得 {now:%Y-%m-%d %H:%M} JST",
+        line("通常受信", counts["normal"]), line("Inbox", counts["inbox"]),
+        line("Inbox 30日", month), line("Inbox 年初以降", year),
+        f"標本重複 {counts['sample_overlap']}件",
+        f"Trash 7日 {counts['trash']['count']}件 ／ 未カバー {counts['uncovered_trash']}件"
+        f" ／ 条件一致・未付与 {counts['trash_missing_delete']}件",
+        f"Delete 条件一致 {counts['delete_matches']}件 ／ ラベルあり {counts['delete_label']}件"
+        f" ／ Trash 外の未付与 {counts['delete_missing_non_trash']}件"
+        f" ／ NeedsReview 競合 {counts['delete_conflicts']['delete_needs_review']}件",
+        f"追加候補 {len(proposals)}件（変更なし）",
+    ]
+    for item in proposals:
+        kind = "Action/Delete" if item.delete else "Type"
+        lines.append(f"D{item.domain_number} P{item.pattern_number} {kind} "
+                     f"標本 {item.sample}件 ／ 全期間 {item.total}件")
+    return "\n".join(lines)
+
+
+def run_audit(config, week, now):
+    audit_proposals.dictionaries(config)
+    master = d.select_master(INPUT)
+    plan = INPUT / "run_plan.json"
+    api = live.reader(INPUT / "message_token.json")
+    end = int(now.timestamp())
+
+    def window(start):
+        return live.window(int(start.timestamp()), end)
+
+    def analyze(snapshot, rules):
+        proposals = audit_proposals.generate(api, snapshot, rules, config)
+        return report(week, now, live.counts(snapshot, rules, set()), proposals)
+
+    text = live.collect(api, master, plan, config["expected_email"],
+                        window(now - timedelta(days=7)),
+                        [window(now - timedelta(days=30)), window(now.replace(
+                            month=1, day=1, hour=0, minute=0, second=0, microsecond=0))],
+                        analyze=analyze, read_sets=read_sets)
+    d.demand(d.select_master(INPUT) == master, "Masterが変更されました")
+    return text
+
+
+def cycle(clock=lambda: datetime.now(schedule.JST), *, cache=None):
+    path = SETTINGS / "schedule.json"
+    config = audit.load(path)
+    token_path = SETTINGS / "slack_bot_token"
+    if cache is None:
+        cache = {}
+
+    def audit_once(week, now):
+        nonlocal token
+        token = token_path.read_text().strip()
+        d.demand(re.fullmatch(r"xoxb-[a-zA-Z0-9-]+", token), "Bot 認証が必要です")
+        if cache.get("week") != week or cache.get("config") != config:
+            cache.clear()
+            text = run_audit(config, week, now)
+            d.demand(audit.load(path) == config, "設定が変更されました")
+            cache.update(week=week, config=config, text=text)
+        return cache["text"]
+
+    token = None
+    phase = schedule.tick(STATE, config, audit_once, lambda text: schedule.deliver(token, text), clock)
+    if phase not in ("retry", "busy"):
+        cache.clear()
+    return phase
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--daemon", action="store_true")
+    parser.add_argument("--reconcile", nargs=2, metavar=("MONDAY", "sent|retry"))
+    args = parser.parse_args(argv)
+    logging.disable(logging.CRITICAL)
+    os.umask(0o077)
+    if args.reconcile:
+        day, action = args.reconcile
+        if action not in ("sent", "retry"):
+            return 2
+        schedule.reconcile(STATE, schedule.monday(day), action == "sent")
+        return 0
+    if os.environ.get("AUDIT_ENABLED") != "true":
+        print("weekly audit disabled")
+        if args.daemon:
+            signal.pause()
+        return 0
+    previous = None
+    cache = {}
+    while True:
+        try:
+            with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
+                phase = cycle(cache=cache)
+        except Exception:
+            phase = "settings-or-state-error"
+        if phase != previous:
+            print("weekly audit", phase, flush=True)
+            previous = phase
+        time.sleep(30)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception:
+        sys.exit("週次監査の設定または履歴を確認してください")

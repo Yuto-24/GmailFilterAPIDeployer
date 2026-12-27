@@ -16,3 +16,7 @@ With a read-only image and only a writable /tmp, the invalid batch limit test re
 For a read-only container running the full suite as the image's app user, add `--tmpfs /app/local:rw,uid=1000,gid=1000,mode=0700` alongside the writable /tmp. Keep networking disabled. Never mount the operator's local directory for these tests. Recheck the image UID and the CLI log setup if either changes. Other causes of exit 3 require separate diagnosis.
 
 At `46740ba`, mounting the whole scripts directory let all 425 tests pass even though the image lacked `/app/scripts/weekly_audit.py`. To verify packaging, mount tests and only the two benchmark modules read-only. Run the Compose example without a scripts mount. The updated image passed the same suite and validated the synthetic candidate with one addition and no removals.
+
+## Scheduled audit packaging (Issue #39, PR #45)
+
+The suite now also needs the host-only `scripts/run_weekly_audit.sh` mounted at its repository path to test host file replacement. Mount that one file, the tests and the two benchmarks. Keep all Python audit modules in the built image. The [Compose smoke test](../../../tests/compose_audit_smoke.sh) replaces the worker network with `none`, mounts synthetic settings and runs the packaged code in two separate containers. Copying only the external state to a new directory produced one mock post before migration and zero after, without another Gmail read. Running twice in one process alone would not detect dependence on in-memory state.

@@ -50,10 +50,15 @@ def preflight(api, master, plan, account):
     return digest, rules, profile["historyId"], labels
 
 
-def capture_samples(api, labels, rules, trash_window, inbox_windows):
+def capture_samples(api, labels, rules, trash_window, inbox_windows, *, read_sets=None):
     """Keep each sample's membership before expanding to the Delete population."""
     def search(query=None, *, label=None, limit=None):
         return audit.strings(list(islice(api.ids(query, label_id=label), limit)))
+
+    def indexed(keys):
+        if read_sets is None:
+            return {(q, lid): search(q, label=lid) for q, lid in keys}
+        return read_sets(api, keys)
 
     normal = search("-in:sent -in:drafts -in:spam -in:trash -in:chats", limit=1000)
     inbox = search(label="INBOX", limit=3000)
@@ -63,7 +68,8 @@ def capture_samples(api, labels, rules, trash_window, inbox_windows):
         periods[f"inbox_period_{index}"] = inbox & search(window, label="INBOX")
 
     deletes = [rule for rule in rules if d.is_delete(rule)]
-    hits = {q: search(q) for q in sorted(set(audit.query_names(deletes)))}
+    queries = sorted(set(audit.query_names(deletes)))
+    hits = {q: ids for (q, _), ids in indexed([(q, None) for q in queries]).items()}
     # A negative-only condition needs the whole mailbox as its universe.
     universe = (search() if any(not messages.search_spec(r)["all"] for r in deletes)
                 else set().union(*hits.values()))
@@ -78,11 +84,13 @@ def capture_samples(api, labels, rules, trash_window, inbox_windows):
     rows = {mid: {"id": mid, "system": [], "user": []} for mid in sorted(ids)}
     # Invert label membership via paged ID lists. Avoid reading individual
     # messages or projecting any headers, snippets or payloads.
-    for lid, row in sorted(labels.items()):
+    selected = [lid for lid, row in sorted(labels.items())
+                if row["type"] == "user" or lid in messages.EXCLUDED | {"INBOX"}]
+    memberships = indexed([(None, lid) for lid in selected if lid not in delete_labels])
+    for lid in selected:
+        row = labels[lid]
         kind = row["type"]
-        if kind == "system" and lid not in messages.EXCLUDED | {"INBOX"}:
-            continue
-        members = labelled if lid in delete_labels else search(label=lid)
+        members = labelled if lid in delete_labels else memberships.pop((None, lid))
         for mid in ids & members:
             rows[mid][kind].append(lid if kind == "system" else row["name"])
     d.demand(all(not messages.EXCLUDED.intersection(rows[mid]["system"]) for mid in normal)
@@ -91,24 +99,26 @@ def capture_samples(api, labels, rules, trash_window, inbox_windows):
              "標本とラベルの対応が一致しません")
     # Relative dates can change matching IDs even with a stable history cursor.
     # Compare the full hit sets before restricting them to the final population.
-    for query, members in hits.items():
-        if messages._mutable_search(query):
-            d.demand(search(query) == members, "取得中にDelete条件の検索結果が変わりました")
+    mutable = [(q, None) for q in queries if messages._mutable_search(q)]
+    for (query, _), members in indexed(mutable).items():
+        d.demand(members == hits[query], "取得中にDelete条件の検索結果が変わりました")
     return {"messages": list(rows.values()),
             "periods": {key: sorted(group) for key, group in periods.items()},
             "query_hits": {q: sorted(group & ids) for q, group in hits.items()}}
 
 
-def collect(api, master, plan, account, trash_window, inbox_windows):
+def collect(api, master, plan, account, trash_window, inbox_windows, *, analyze=None, read_sets=None):
     plan_hash = d.file_hash(plan)
     digest, rules, start, labels = preflight(api, master, plan, account)
-    snapshot = capture_samples(api, labels, rules, trash_window, inbox_windows)
+    options = {} if read_sets is None else {"read_sets": read_sets}
+    snapshot = capture_samples(api, labels, rules, trash_window, inbox_windows, **options)
+    snapshot["master_sha256"] = digest
+    result = analyze(snapshot, rules) if analyze else (snapshot, rules)
     verify(api, labels, rules)
     d.demand(api.labels() == labels and api.history_start() == start
              and d.file_hash(master) == digest and d.file_hash(plan) == plan_hash,
              "取得中にラベル定義・履歴・Master・配備記録が変わりました")
-    snapshot["master_sha256"] = digest
-    return snapshot, rules
+    return result
 
 
 def counts(snapshot, rules, protected):

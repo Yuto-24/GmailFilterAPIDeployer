@@ -15,3 +15,6 @@ __pycache__/
 
 # Offline audit inputs, reports and candidates
 /weekly-audit/
+
+# Private settings for scheduled audits
+**/slack_bot_token

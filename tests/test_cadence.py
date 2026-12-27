@@ -113,42 +113,55 @@ class CadenceTests(unittest.TestCase):
         d.save_json(pending, self.plan)
         original = pending.read_bytes()
         journal = self.local / 'logs' / (self.plan['approval_digest'] + '.json')
+        # Reproduce the six HTTP 500 responses observed before the #25 stop.
+        failures = {25: 1, 27: 2, 28: 3}
+        attempted = []
         deleted = []
         delete = FakeFilters.delete
 
         def failing(fake, **kwargs):
             def send():
-                deleted.append(kwargs['id'])
-                if 28 <= len(deleted) <= 30:
+                attempted.append(kwargs['id'])
+                step = len(deleted) + 1
+                if failures.get(step):
+                    failures[step] -= 1
                     error = ApiError(500)
                     error.content = b'{"error":{"message":"private","errors":[{"reason":"backendError"}]}}'
                     raise error
-                return delete(fake, **kwargs).execute()
+                result = delete(fake, **kwargs).execute()
+                deleted.append(kwargs['id'])
+                return result
             return Req(send)
 
         argv = ['run', '--local-dir', str(self.local), '--expected-email', self.plan['account']]
         with patch.object(d, 'get_client', return_value=(self.client, object())), \
              patch.object(d, 'account_email', return_value=self.plan['account']), \
-             patch.object(d, 'confirm_interactive', return_value=True), \
+             patch.object(d, 'confirm_interactive', return_value=True) as approval, \
+             patch.object(d, 'make_plan', side_effect=AssertionError('must not replan')), \
              patch.object(FakeFilters, 'delete', failing), redirect_stderr(self.output):
             self.assertEqual(d.main(argv), 2)
             self.assertEqual(pending.read_bytes(), original)
             state = json.loads(journal.read_text())
             self.assertEqual(state['completed_remove'], 27)
-            self.assertEqual(len(deleted), 30)
-            self.assertEqual(len(set(deleted[27:])), 1)
+            self.assertEqual((len(attempted), len(deleted)), (33, 27))
+            self.assertEqual(state['plan_digest'], self.plan['approval_digest'])
             self.assertEqual(d.main(argv), 0)
+        self.assertEqual(approval.call_count, 2)
         self.assertTrue(json.loads(journal.read_text())['verified'])
         self.assertFalse(pending.exists())
-        self.assertEqual(deleted[30], deleted[27])
-        self.assertEqual(len(set(deleted[:27] + deleted[30:])), 115)
-        self.assertEqual(len(deleted), 118)
+        self.assertEqual((len(deleted), len(set(deleted))), (115, 115))
+        self.assertEqual(attempted[33:], deleted[27:])
+        self.assertEqual(attempted[:33], deleted[:24] + [deleted[24]] * 2 + [deleted[25]]
+                         + [deleted[26]] * 3 + [deleted[27]] * 3)
         stop = next(line for line in self.output.getvalue().splitlines() if 'STOP:' in line)
         for token in ('filters.delete [28/115]', 'HTTP 500', 'ApiError', 'backendError', '3/3', '同じMaster'):
             self.assertIn(token, stop)
         self.assertNotIn('private', self.output.getvalue())
         errors = [e for e in state['events'] if e['kind'] == 'api_error']
-        self.assertEqual([e['attempt'] for e in errors], [1, 2, 3])
+        self.assertEqual([(e['step'], e['attempt']) for e in errors],
+                         [(25, 1), (27, 1), (27, 2), (28, 1), (28, 2), (28, 3)])
+        checks = [e['after_wait'] for e in state['events'] if e['kind'] == 'reconciled_before_retry']
+        self.assertEqual(checks, [False, True] * 5 + [False])
         for event in errors:
             self.assertEqual(event['exception_type'], 'ApiError')
             self.assertEqual(event['reasons'], ['backendError'])

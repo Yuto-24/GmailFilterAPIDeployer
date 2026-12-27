@@ -205,6 +205,8 @@ def timed_operation(label: str, call, verbose: bool = False, *, api_kind=None,
 API_RETRY_DELAYS_SECONDS = (1, 2)
 RECOVERY_STOP = ("保留計画・進捗ログを保持して停止しました。Gmail実設定を確認し、"
                  "同じMasterで run を再実行して再開してください。planの作り直しは不要です。")
+MUTATION_STOP = ("保留計画・進捗ログを保持して停止しました。原因とGmail実設定を確認後、同じMasterで"
+                 "元の run または apply（同じ計画・進捗ログを指定）を再実行してください。planの作り直しは不要です。")
 
 
 def transient_api_error(exc: Exception) -> bool:
@@ -217,7 +219,7 @@ def transient_api_error(exc: Exception) -> bool:
                 errors = json.loads(exc.content)["error"]["errors"]
                 reasons = {entry["reason"] for entry in errors}
                 return bool(reasons) and reasons <= {"rateLimitExceeded", "userRateLimitExceeded"}
-            except (AttributeError, KeyError, TypeError, ValueError):
+            except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
                 return False
         return False
     # Do not classify arbitrary OSError/programming/auth errors as transient.
@@ -256,9 +258,19 @@ def api_error_details(exc: Exception) -> dict:
                 details["errors"] = [{k: value[:4096] for k in ("reason", "domain", "message")
                                       if isinstance(value := row.get(k), str)}
                                      for row in errors[:25] if isinstance(row, dict)]
-    except (AttributeError, TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError, RecursionError):
         pass
     return details
+
+
+def recovery_diagnostic(exc: Exception) -> tuple[dict, str]:
+    """Only expose bounded reason identifiers, never response messages or headers."""
+    details = api_error_details(exc)
+    reasons = list(dict.fromkeys(row["reason"] for row in details.get("errors", [])
+                                 if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", row.get("reason", ""))))
+    codes = dict.fromkeys([details["code"], details["exception_type"], *reasons])
+    return {"error": details["code"], "exception_type": details["exception_type"],
+            "reasons": reasons}, " / ".join(codes)
 
 
 def retry_wait(label: str, attempt: int, exc: Exception, verbose: bool) -> None:
@@ -294,33 +306,32 @@ def recover_mutation(label: str, call, reconcile, record, *, verbose=False):
         try:
             return timed_operation(label, call, verbose)
         except Exception as exc:
-            if not transient_api_error(exc):
+            transient = transient_api_error(exc)
+            if not transient and not isinstance(getattr(getattr(exc, "resp", None), "status", None), int):
                 raise
-            details = {"attempt": attempt + 1, "error": api_error_code(exc)}
-            try:
-                errors = api_error_details(exc).get("errors", [])
-            except RecursionError:
-                errors = []  # Diagnostic parsing must not prevent reconciliation.
-            # Only surface bounded reason identifiers, never Google messages or headers.
-            reasons = list(dict.fromkeys(row["reason"] for row in errors
-                                         if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", row.get("reason", ""))))
-            record({"kind": "api_error", **details, "exception_type": type(exc).__name__, "reasons": reasons})
-            codes = dict.fromkeys([details["error"], type(exc).__name__, *reasons])
-            diagnostic = f"試行 {attempt + 1}/{len(API_RETRY_DELAYS_SECONDS) + 1}（{' / '.join(codes)}）"
+            fields, codes = recovery_diagnostic(exc)
+            record({"kind": "api_error", "attempt": attempt + 1, **fields})
+            diagnostic = f"試行 {attempt + 1}/{len(API_RETRY_DELAYS_SECONDS) + 1}（{codes}）"
+            if not transient:
+                # Keep the original exception for the caller's readback and exit status.
+                exc.mutation_stop = f"{label}: {diagnostic} 自動再試行の対象外です。" + MUTATION_STOP
+                raise
+            details = {"attempt": attempt + 1, "error": fields["error"]}
             for after_wait in (False, True):
                 if after_wait:
                     if attempt == len(API_RETRY_DELAYS_SECONDS):
                         raise DeploymentError(f"{label}: {diagnostic} 一時障害の再試行上限に到達。"
-                                              + RECOVERY_STOP) from exc
+                                              + MUTATION_STOP) from exc
                     retry_wait(label, attempt, exc, verbose)
                 try:
                     applied, result = reconcile()
                 except Exception as read_exc:
+                    read_fields, read_codes = recovery_diagnostic(read_exc)
                     record({"kind": "reconciliation_failed", **details,
-                            "read_error": api_error_code(read_exc)})
-                    raise DeploymentError(f"{label}: {diagnostic} 照合失敗（{api_error_code(read_exc)}）。"
+                            **{"read_" + key: value for key, value in read_fields.items()}})
+                    raise DeploymentError(f"{label}: {diagnostic} 照合失敗（{read_codes}）。"
                                           "変更結果が不明、または外部変更を検出。"
-                                          + RECOVERY_STOP) from read_exc
+                                          + MUTATION_STOP) from read_exc
                 if applied:
                     record({"kind": "reconciled_after_error", **details})
                     print(f"{timestamp_prefix()}{label}: エラー後の実設定照合で反映済みと確認。"
@@ -2458,6 +2469,9 @@ def main(argv=None):
                 print("STOP: " + (context + ": " if context else "") + str(exc), file=sys.stderr)
                 return 2
             except Exception as exc:
+                if getattr(exc, "mutation_stop", None):
+                    print("STOP: " + exc.mutation_stop, file=sys.stderr)
+                    return 3
                 context = getattr(exc, "message_stop_context", None)
                 print("STOP: " + (context or "予期しないエラーです。途中まで反映された可能性があります。planを再実行せず状態照合してください") + ": " + str(exc), file=sys.stderr)
                 return 3

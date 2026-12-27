@@ -281,8 +281,33 @@ class RecoveryTests(unittest.TestCase):
         self.assert_complete()
 
     def test_serial_stop_distinguishes_write_and_read_failure(self):
-        with self.assertRaisesRegex(d.DeploymentError, "1/3.*HTTP 500.*backendError.*HTTP 503.*変更結果が不明"):
-            d.recover_mutation("delete", Mock(side_effect=ApiError()), Mock(side_effect=ApiError(503)), Mock())
+        events = []
+        with self.assertRaisesRegex(d.DeploymentError, "1/3.*HTTP 500.*backendError.*HTTP 503.*serviceUnavailable"):
+            d.recover_mutation("delete", Mock(side_effect=ApiError()),
+                               Mock(side_effect=ApiError(503, "serviceUnavailable")), events.append)
+        self.assertEqual(events[-1]["read_error"], "HTTP 503")
+        self.assertEqual(events[-1]["read_exception_type"], "ApiError")
+        self.assertEqual(events[-1]["read_reasons"], ["serviceUnavailable"])
+
+    def test_lost_delete_response_then_failed_read_resumes_without_second_delete(self):
+        calls = self.fail_first(FakeFilters, "delete", applied=True, error=TimeoutError("private"))
+        fetch = d.api_fetch
+
+        def read(*args, **kwargs):
+            if calls:
+                raise ApiError(503, "backendError")
+            return fetch(*args, **kwargs)
+
+        with patch.object(d, "api_fetch", read), self.assertRaisesRegex(
+                d.DeploymentError, "1/3.*TimeoutError.*HTTP 503.*backendError") as stop:
+            self.deploy()
+        self.assertNotIn("private", str(stop.exception))
+        self.assertEqual(len(calls), 1)
+        self.sleeper.assert_not_called()
+        self.assertEqual(json.loads(self.log.read_text())["completed_remove"], 0)
+        self.deploy()
+        self.assertEqual(len(calls), len(self.plan["remove"]))
+        self.assert_complete()
 
     def test_serial_diagnostics_exclude_free_text_and_tolerate_invalid_json(self):
         for body in (b'broken', b'[' * 16000, b'{"error":{"errors":[{"reason":"private@example.invalid"}]}}'):
@@ -296,6 +321,42 @@ class RecoveryTests(unittest.TestCase):
                 self.assertIn("HTTP 429", str(stop.exception))
                 self.assertNotIn("private", str(stop.exception))
                 self.assertEqual([e["reasons"] for e in events if e["kind"] == "api_error"], [[], [], []])
+
+    def test_serial_permanent_http_stop_reports_reason_without_response_text(self):
+        self.plan = d.select_plan_groups(self.plan, ["other"])
+        pending = self.local / "run_pending.json"
+        d.save_json(pending, self.plan)
+        error = ApiError(403, "domainPolicy")
+        error.args = ("private response",)
+        calls = self.fail_first(FakeFilters, "delete", error=error)
+        with patch.object(d, "get_client", return_value=(self.client, object())), \
+             patch.object(d, "account_email", return_value=self.plan["account"]), \
+             patch.object(d, "confirm_interactive", return_value=True), redirect_stderr(self.output):
+            self.assertEqual(d.main(["run", "--local-dir", str(self.local),
+                                     "--expected-email", self.plan["account"]]), 3)
+        self.assertEqual(len(calls), 1)
+        self.sleeper.assert_not_called()
+        self.assertTrue(pending.exists())
+        self.assertRegex(self.output.getvalue(), r"STOP: .*filters.delete.*1/3.*HTTP 403.*domainPolicy")
+        self.assertNotIn("private response", self.output.getvalue())
+
+    def test_only_rate_limits_allow_403_write_retry(self):
+        call = Mock(side_effect=[ApiError(403, "userRateLimitExceeded"), None])
+        reconcile = Mock(return_value=(False, None))
+        events = []
+        d.recover_mutation("delete", call, reconcile, events.append)
+        self.assertEqual((call.call_count, reconcile.call_count), (2, 2))
+        self.assertEqual(events[0]["reasons"], ["userRateLimitExceeded"])
+        self.sleeper.assert_called_once_with(1.25)
+
+        error = ApiError(403)
+        error.content = b'{"error":{"errors":[{"reason":"rateLimitExceeded"},{"reason":"domainPolicy"}]}}'
+        call = Mock(side_effect=error)
+        with self.assertRaises(ApiError):
+            d.recover_mutation("delete", call, reconcile, events.append)
+        call.assert_called_once()
+        self.assertEqual(events[-1]["reasons"], ["rateLimitExceeded", "domainPolicy"])
+        self.sleeper.assert_called_once()
 
     def test_permanent_write_error_is_not_retried(self):
         calls = self.fail_first(FakeFilters, "delete", error=ApiError(403, "domainPolicy"))
@@ -491,7 +552,7 @@ class ReadRetryTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
     def test_malformed_or_mixed_403_reasons_are_not_retryable(self):
-        for body in (b"invalid-json", b"{}", b'{"error": {"errors": []}}',
+        for body in (b"invalid-json", b"[" * 16000, b"{}", b'{"error": {"errors": []}}',
                      b'{"error": {"errors": [{"reason": "rateLimitExceeded"}, {"reason": "domainPolicy"}]}}'):
             err = ApiError(403)
             err.content = body
@@ -534,6 +595,23 @@ class SdkTransportTests(unittest.TestCase):
         sender.assert_called_once()
         self.assertEqual(sender.call_args.kwargs["timeout"], 60)
         self.assertFalse(sender.call_args.kwargs["allow_redirects"])
+
+    def test_rate_limit_header_reaches_sdk_without_changing_recovery_or_logging_headers(self):
+        response = self.response(429, ApiError(429, "rateLimitExceeded").content)
+        response.headers["Retry-After"] = "120"
+        response.headers["X-Private"] = "private"
+        request = self.api.users().settings().filters().delete(userId="me", id="synthetic")
+        events = []
+        with patch.object(self.http.session, "send", return_value=response) as sender, \
+             patch.object(d.time, "sleep") as sleep, patch.object(d.random, "uniform", return_value=0), \
+             self.assertRaisesRegex(d.DeploymentError, "3/3.*HTTP 429.*HttpError.*rateLimitExceeded") as stop:
+            d.recover_mutation("delete", lambda: request.execute(num_retries=0),
+                               lambda: (False, None), events.append)
+        self.assertEqual(stop.exception.__cause__.resp.get("retry-after"), "120")
+        self.assertEqual(sender.call_count, 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
+        for token in ("private", "120", "synthetic"):
+            self.assertNotIn(token, str(stop.exception) + json.dumps(events))
 
     def test_real_sdk_does_not_replay_disconnection_or_timeout(self):
         for error, expected in ((requests.exceptions.ConnectionError("BadStatusLine"), ConnectionError),

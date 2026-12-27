@@ -27,6 +27,8 @@ services:
 
   audit-worker:
     profiles: ["scheduled-audit"]
+    secrets:
+      - slack_bot_token
     build: .
     init: true
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
@@ -58,3 +60,7 @@ services:
         target: /state
         bind:
           create_host_path: false
+
+secrets:
+  slack_bot_token:
+    file: "${AUDIT_SLACK_TOKEN_FILE:-${HOME}/.config/gmail-notifications/slack-bot-token}"

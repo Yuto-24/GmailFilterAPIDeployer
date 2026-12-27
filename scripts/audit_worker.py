@@ -20,6 +20,7 @@ from scripts import weekly_audit as audit
 INPUT = Path("/input")
 SETTINGS = Path("/settings")
 STATE = Path("/state")
+BOT_TOKEN = Path("/run/secrets/slack_bot_token")
 
 
 def read_sets(api, keys):
@@ -139,13 +140,12 @@ def settings(path):
 def cycle(clock=lambda: datetime.now(schedule.JST), *, cache=None):
     path = SETTINGS / "schedule.json"
     config = settings(path)
-    token_path = SETTINGS / "slack_bot_token"
     if cache is None:
         cache = {}
 
     def audit_once(week, now):
         nonlocal token
-        token = read_bot_token(token_path)
+        token = read_bot_token(BOT_TOKEN)
         if cache.get("week") != week or cache.get("config") != config:
             cache.clear()
             text = run_audit(config, week, now)

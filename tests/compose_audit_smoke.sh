@@ -10,7 +10,14 @@ trial=$(mktemp -d)
 trap 'rm -rf -- "$trial"' EXIT
 export AUDIT_INPUT_DIR="$trial/input" AUDIT_SETTINGS_DIR="$trial/settings" AUDIT_STATE_DIR="$trial/state"
 export LOCAL_UID="$(id -u)" LOCAL_GID="$(id -g)" AUDIT_ENABLED=false
-mkdir "$AUDIT_INPUT_DIR" "$AUDIT_SETTINGS_DIR" "$AUDIT_STATE_DIR"
+mkdir "$AUDIT_INPUT_DIR" "$AUDIT_SETTINGS_DIR" "$AUDIT_STATE_DIR" "$trial/legacy"
+# Test the default path under a disposable HOME. Preserve the Docker context.
+export DOCKER_CONFIG="${DOCKER_CONFIG:-$HOME/.docker}"
+export HOME="$trial/home"
+unset AUDIT_SLACK_TOKEN_FILE
+shared="$HOME/.config/gmail-notifications"
+mkdir -p "$shared"
+printf 'xoxb-synthetic-%s-%s\n' "$RANDOM" "$RANDOM" > "$shared/slack-bot-token"
 # Exercise host placement with a synthetic credential, even with shell tracing
 # enabled in the child. Never print the captured output.
 unset AUDIT_TIME_JST
@@ -18,11 +25,11 @@ secret="xoxb-synthetic-$RANDOM-$RANDOM"
 place() {
   printf '%s\n' "$secret" | bash -x scripts/install_audit_token.sh "$1" 2>&1
 }
-log=$(place "$AUDIT_SETTINGS_DIR")
+log=$(place "$trial/legacy")
 [[ $log != *"$secret"* ]]
-[[ $(stat -c %a "$AUDIT_SETTINGS_DIR/slack_bot_token") == 600 ]]
-[[ $(<"$AUDIT_SETTINGS_DIR/slack_bot_token") == "$secret" ]]
-if place "$AUDIT_SETTINGS_DIR" >/dev/null; then exit 1; fi
+[[ $(stat -c %a "$trial/legacy/slack_bot_token") == 600 ]]
+[[ $(<"$trial/legacy/slack_bot_token") == "$secret" ]]
+if place "$trial/legacy" >/dev/null; then exit 1; fi
 mkdir "$trial/rejected"
 if printf '%s\n' 'xoxp-synthetic' | scripts/install_audit_token.sh "$trial/rejected" 2>/dev/null; then exit 1; fi
 test ! -e "$trial/rejected/slack_bot_token"
@@ -31,6 +38,7 @@ if place "$trial/checkout/settings" >/dev/null; then exit 1; fi
 cp .gitignore "$trial/checkout/"
 place "$trial/checkout/settings" >/dev/null
 git -C "$trial/checkout" check-ignore -q settings/slack_bot_token
+git -C "$trial/checkout" check-ignore -q settings/slack-bot-token
 unset secret log
 cat > "$trial/compose.test.yaml" <<'YAML'
 services:
@@ -51,7 +59,8 @@ run_worker() {
 run_worker audit-worker --help >/dev/null
 # Prepare only the temporary input/settings mounts. Both are read-only on the worker.
 docker run --rm --network none --read-only --user "$LOCAL_UID:$LOCAL_GID" \
-  -i --mount "type=bind,src=$trial,dst=/trial" -v "$PWD/tests:/app/tests:ro" \
+  -i --mount "type=bind,src=$AUDIT_INPUT_DIR,dst=/trial/input" \
+  --mount "type=bind,src=$AUDIT_SETTINGS_DIR,dst=/trial/settings" -v "$PWD/tests:/app/tests:ro" \
   -e PYTHONPATH=/app:/app/tests --entrypoint python "$AUDIT_TEST_IMAGE" - <<'PY'
 from pathlib import Path
 from test_audit_worker import CONFIG, live, write_xml
@@ -69,6 +78,12 @@ import os
 import sys
 from test_audit_worker import FakeGmail, mock_slack, patch, live, worker
 assert os.environ["AUDIT_TIME_JST"] == "07:00"
+assert os.environ["AUDIT_ENABLED"] == "false"
+assert "AUDIT_SLACK_TOKEN_FILE" not in os.environ
+assert not (worker.SETTINGS / "slack_bot_token").exists()
+assert str(worker.BOT_TOKEN) == "/run/secrets/slack_bot_token"
+assert worker.BOT_TOKEN.stat().st_mode & 0o777 == 0o600
+assert os.statvfs(worker.BOT_TOKEN).f_flag & os.ST_RDONLY
 assert os.environ["AUDIT_SLACK_CHANNEL"] == "C0CME3RHG2D"
 now = datetime.fromisoformat(sys.argv[1]).astimezone()
 with mock_slack() as posts, patch.object(live, "reader", return_value=FakeGmail()) as auth, patch("time.sleep"):
@@ -86,5 +101,10 @@ check_tick UTC 2026-12-27T22:00:00Z sent 1
 check_tick Asia/Tokyo 2026-12-28T07:01:00+09:00 sent 0
 cp -R "$AUDIT_STATE_DIR" "$trial/migrated"
 export AUDIT_STATE_DIR="$trial/migrated"
+# A different device gets an independently provisioned file, not a state copy.
+mv "$shared" "$trial/old-device"
+mkdir "$trial/other-device"
+export AUDIT_SLACK_TOKEN_FILE="$trial/other-device/slack-bot-token"
+printf 'xoxb-synthetic-%s-%s\n' "$RANDOM" "$RANDOM" > "$AUDIT_SLACK_TOKEN_FILE"
 check_tick America/Los_Angeles 2026-12-27T14:02:00-08:00 sent 0
 check_tick America/Los_Angeles 2027-01-03T14:00:00-08:00 sent 1

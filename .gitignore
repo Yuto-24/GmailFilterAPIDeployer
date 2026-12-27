@@ -19,3 +19,4 @@ __pycache__/
 # Private settings for scheduled audits
 **/slack_bot_token
 **/.slack_bot_token.*
+**/slack-bot-token

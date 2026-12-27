@@ -314,14 +314,27 @@ class TokenTests(unittest.TestCase):
 
 
 class IntegratedTests(unittest.TestCase):
+    def test_missing_secret_never_uses_old_settings_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            live.d.save_json(root / "schedule.json", CONFIG)
+            (root / "slack_bot_token").write_text("xoxb-legacy")
+            (root / "slack_bot_token").chmod(0o600)
+            with patch.multiple(worker, STATE=root, SETTINGS=root, BOT_TOKEN=root / "absent"), \
+                    patch.object(worker, "run_audit") as generate, patch.object(schedule, "deliver") as send:
+                self.assertEqual(worker.cycle(lambda: NOW), "retry")
+                generate.assert_not_called()
+                send.assert_not_called()
+
     def test_retry_reuses_only_in_memory_aggregate(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             live.d.save_json(root / "schedule.json", CONFIG)
-            (root / "slack_bot_token").write_text("xoxb-synthetic")
-            (root / "slack_bot_token").chmod(0o600)
+            token = root / "shared-secret"
+            token.write_text("xoxb-synthetic")
+            token.chmod(0o600)
             cache = {}
-            with patch.multiple(worker, STATE=root, SETTINGS=root), \
+            with patch.multiple(worker, STATE=root, SETTINGS=root, BOT_TOKEN=token), \
                     patch.object(worker, "run_audit", return_value="aggregate") as generate, \
                     patch.object(schedule, "deliver", side_effect=[90, None]) as send:
                 self.assertEqual(worker.cycle(lambda: NOW, cache=cache), "retry")
@@ -339,10 +352,11 @@ class IntegratedTests(unittest.TestCase):
             live.d.save_json(root / "run_plan.json", {"account": CONFIG["expected_email"],
                                                      "target_sha256": live.d.file_hash(master)})
             live.d.save_json(root / "schedule.json", CONFIG)
-            (root / "slack_bot_token").write_text("xoxb-synthetic")
-            (root / "slack_bot_token").chmod(0o600)
+            token = root / "shared-secret"
+            token.write_text("xoxb-synthetic")
+            token.chmod(0o600)
             api = FakeGmail()
-            with patch.multiple(worker, STATE=root, INPUT=root, SETTINGS=root), \
+            with patch.multiple(worker, STATE=root, INPUT=root, SETTINGS=root, BOT_TOKEN=token), \
                     patch.object(live, "reader", return_value=api), patch("time.sleep"):
                 self.assertEqual(worker.cycle(lambda: NOW), "sent")
                 self.assertEqual(worker.cycle(lambda: NOW), "sent")

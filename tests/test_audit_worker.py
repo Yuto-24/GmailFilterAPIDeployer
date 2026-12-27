@@ -1,6 +1,6 @@
 """Everything here is synthetic, including the HTTP listener on loopback."""
 from contextlib import contextmanager
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
@@ -16,8 +16,8 @@ from scripts import live_weekly_audit as live
 from test_deployer import write_xml
 
 MONDAY = date(2026, 12, 28)
-NOW = datetime(2026, 12, 28, 10, tzinfo=schedule.JST)
-CONFIG = dict(expected_email="test@example.invalid", first_monday=str(MONDAY), time_jst="09:30",
+NOW = datetime(2026, 12, 28, 7, tzinfo=schedule.JST)
+CONFIG = dict(expected_email="test@example.invalid", first_monday=str(MONDAY),
               retry_seconds=80, min_occurrences=2, domains=["test.invalid"],
               patterns=[{"terms": ["weekly", "digest"], "label": "Action/Delete"},
                         {"terms": ["order"], "label": "Type/Shopping"}])
@@ -44,9 +44,9 @@ class ScheduleTests(unittest.TestCase):
                 schedule.due(NOW, dict(CONFIG, time_jst=value))
 
     def test_jst_monday_boundary_and_late_start(self):
-        self.now = NOW - timedelta(minutes=31)
+        self.now = NOW - timedelta(seconds=1)
         self.assertEqual(self.run_tick(), "pending")
-        self.assertEqual(schedule.due(NOW - timedelta(minutes=30), CONFIG), MONDAY)
+        self.assertEqual(schedule.due(NOW, CONFIG), MONDAY)
         self.now += timedelta(days=4)
         self.assertEqual(self.run_tick(), "sent")
         self.now += timedelta(days=2)
@@ -54,6 +54,36 @@ class ScheduleTests(unittest.TestCase):
         self.audit.assert_called_once()
         self.send.assert_called_once()
         self.assertNotIn("transient", (self.state / f"{MONDAY}.json").read_text())
+
+    def test_sunday_utc_and_us_monday_tokyo_one_week(self):
+        # These clocks show the same instant across the date boundary.
+        for instant in ("2026-12-27T22:00:00+00:00", "2026-12-27T14:00:00-08:00",
+                        "2026-12-28T07:00:00+09:00", "2026-12-28T11:00:00+13:00"):
+            self.now = datetime.fromisoformat(instant)
+            self.assertIsNone(schedule.due(self.now - timedelta(microseconds=1), CONFIG))
+            self.assertEqual(self.run_tick(), "sent")
+        self.audit.assert_called_once_with(MONDAY, NOW)
+        self.assertIs(self.audit.call_args.args[1].tzinfo, schedule.JST)
+        self.send.assert_called_once()
+        self.now = (NOW + timedelta(days=7)).astimezone(timezone.utc)
+        self.assertEqual(self.run_tick(), "sent")
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(self.audit.call_args.args[0], date(2027, 1, 4))
+
+    def test_compose_time_precedence_and_channel_guard(self):
+        path = self.state / "schedule.json"
+        live.d.save_json(path, dict(CONFIG, time_jst="09:30"))
+        with patch.dict(os.environ, AUDIT_TIME_JST="07:00", AUDIT_SLACK_CHANNEL=schedule.CHANNEL):
+            self.assertEqual(schedule.due(NOW, worker.settings(path)), MONDAY)
+            os.environ["AUDIT_TIME_JST"] = "08:00"
+            self.assertIsNone(schedule.due(NOW, worker.settings(path)))
+            os.environ["AUDIT_SLACK_CHANNEL"] = "unexpected"
+            with patch.multiple(worker, STATE=self.state, SETTINGS=self.state), \
+                    patch.object(worker, "run_audit") as run, patch.object(schedule, "deliver") as send:
+                with self.assertRaises(live.d.DeploymentError):
+                    worker.cycle(lambda: NOW)
+                run.assert_not_called()
+                send.assert_not_called()
 
     def test_migration_and_multiple_missed_weeks_only_one_fresh_snapshot(self):
         self.run_tick()
@@ -257,12 +287,39 @@ def mock_slack():
             thread.join()
 
 
+class TokenTests(unittest.TestCase):
+    def test_only_private_regular_owned_bot_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "slack_bot_token"
+            path.write_text("xoxb-synthetic\n")
+            for mode in (0o400, 0o600):
+                path.chmod(mode)
+                self.assertTrue(worker.read_bot_token(path))
+            with patch("os.geteuid", return_value=os.geteuid() + 1):
+                with self.assertRaises(live.d.DeploymentError):
+                    worker.read_bot_token(path)
+            link = path.with_name("symlink")
+            link.symlink_to(path)
+            with self.assertRaises(OSError):
+                worker.read_bot_token(link)
+            for mode in (0o640, 0o644, 0o777):
+                path.chmod(mode)
+                with self.assertRaises(live.d.DeploymentError):
+                    worker.read_bot_token(path)
+            path.chmod(0o600)
+            for bad in ("xoxp-synthetic", "xoxb-one\nxoxb-two", ""):
+                path.write_text(bad)
+                with self.assertRaises(live.d.DeploymentError):
+                    worker.read_bot_token(path)
+
+
 class IntegratedTests(unittest.TestCase):
     def test_retry_reuses_only_in_memory_aggregate(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             live.d.save_json(root / "schedule.json", CONFIG)
             (root / "slack_bot_token").write_text("xoxb-synthetic")
+            (root / "slack_bot_token").chmod(0o600)
             cache = {}
             with patch.multiple(worker, STATE=root, SETTINGS=root), \
                     patch.object(worker, "run_audit", return_value="aggregate") as generate, \
@@ -283,6 +340,7 @@ class IntegratedTests(unittest.TestCase):
                                                      "target_sha256": live.d.file_hash(master)})
             live.d.save_json(root / "schedule.json", CONFIG)
             (root / "slack_bot_token").write_text("xoxb-synthetic")
+            (root / "slack_bot_token").chmod(0o600)
             api = FakeGmail()
             with patch.multiple(worker, STATE=root, INPUT=root, SETTINGS=root), \
                     patch.object(live, "reader", return_value=api), patch("time.sleep"):

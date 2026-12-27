@@ -38,6 +38,8 @@ services:
     security_opt: [no-new-privileges:true]
     environment:
       AUDIT_ENABLED: "${AUDIT_ENABLED:-false}"
+      AUDIT_TIME_JST: "${AUDIT_TIME_JST:-07:00}"
+      AUDIT_SLACK_CHANNEL: "C0CME3RHG2D"
     volumes:
       - type: bind
         source: ${AUDIT_INPUT_DIR:-./local}

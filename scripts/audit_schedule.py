@@ -23,7 +23,7 @@ def monday(value):
 
 def due(now, config):
     first = monday(config["first_monday"])
-    at = config["time_jst"]
+    at = config.get("time_jst", "07:00")
     if not re.fullmatch(r"[0-2]\d:[0-5]\d", at):
         raise ValueError("実行時刻が必要です")
     local = now.astimezone(JST)
@@ -123,7 +123,7 @@ def tick(root: Path, config, audit, send, clock):
     with exclusive(root) as locked:
         if not locked:
             return "busy"
-        now = clock()
+        now = clock().astimezone(JST)
         week = due(now, config)
         if week is None:
             return "pending"

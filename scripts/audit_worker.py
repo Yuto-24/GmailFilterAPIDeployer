@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import stat
 import sys
 import time
 
@@ -114,21 +115,41 @@ def run_audit(config, week, now):
     return text
 
 
+def read_bot_token(path):
+    # Check the opened file, not the path, to avoid following a swapped link.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "r", encoding="ascii") as source:
+        info = os.fstat(source.fileno())
+        d.demand(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                 and stat.S_IMODE(info.st_mode) in (0o400, 0o600), "Bot 認証ファイルの権限が不正です")
+        value = source.read().removesuffix("\n")
+    d.demand(re.fullmatch(r"xoxb-[a-zA-Z0-9-]+", value), "Bot 認証が必要です")
+    return value
+
+
+def settings(path):
+    config = audit.load(path)
+    d.demand(os.environ.get("AUDIT_SLACK_CHANNEL", schedule.CHANNEL) == schedule.CHANNEL,
+             "指定の通知先以外は使えません")
+    if "AUDIT_TIME_JST" in os.environ:
+        config["time_jst"] = os.environ["AUDIT_TIME_JST"]
+    return config
+
+
 def cycle(clock=lambda: datetime.now(schedule.JST), *, cache=None):
     path = SETTINGS / "schedule.json"
-    config = audit.load(path)
+    config = settings(path)
     token_path = SETTINGS / "slack_bot_token"
     if cache is None:
         cache = {}
 
     def audit_once(week, now):
         nonlocal token
-        token = token_path.read_text().strip()
-        d.demand(re.fullmatch(r"xoxb-[a-zA-Z0-9-]+", token), "Bot 認証が必要です")
+        token = read_bot_token(token_path)
         if cache.get("week") != week or cache.get("config") != config:
             cache.clear()
             text = run_audit(config, week, now)
-            d.demand(audit.load(path) == config, "設定が変更されました")
+            d.demand(settings(path) == config, "設定が変更されました")
             cache.update(week=week, config=config, text=text)
         return cache["text"]
 

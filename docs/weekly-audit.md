@@ -115,7 +115,7 @@ docker build -t gmail-audit:local .
 
 ## 週次ワーカー
 
-2026-12-28 の #39 で確認した仕様。Compose の `audit-worker` が月曜 JST に取得、候補生成、レポート作成、Slack 通知を行います。LLM、Dot、ホストの cron、ホストの Python は使いません。実行時刻は未決定です。通常の `docker compose up` では対象外で、プロファイルを指定しても `AUDIT_ENABLED=true` がなければ監査・通知を開始しません。
+2026-12-28 02:10 JST に #39 の実行時刻と通知専用 Bot の作成が承認されました。Compose の `audit-worker` が毎週月曜 07:00 JST（日曜 22:00 UTC）から取得、候補生成、レポート作成、Slack 通知を順に行います。LLM、Dot、ホストの cron、ホストの Python は使いません。本番の有効化は別途承認後です。通常の `docker compose up` では対象外で、プロファイルを指定しても `AUDIT_ENABLED=true` がなければ監査・通知を開始しません。
 
 - 通常受信の最新1,000件と Inbox 最大3,000件を別々に取得します。Inbox の直近30日・年初以降はその標本との共通部分です。Trash は実行時点から直近7日間の日付のメールが対象です。ゴミ箱に移した日時は使いません。
 - Master のハッシュと配備記録、アカウント、現行フィルタを照合し、取得中の履歴・ラベル定義・フィルタ・Master・配備記録の変化をチェックします。ID 一覧の一部は読み取り専用 GET をまとめて要求します。Gmail の本文・件名・送信者ヘッダーを取得しません。
@@ -138,13 +138,14 @@ docker build -t gmail-audit:local .
 
 ### 設定と候補の読み方
 
-次は合成データ用の設定例です。日付・時刻・再試行間隔・出現回数・辞書は例であり、本番用の既定値はありません。`first_monday` は対象開始の月曜日、`time_jst` は24時間表記の実行時刻です。空欄では起動できません。
+Compose は `AUDIT_TIME_JST=07:00` を既定値とし、旧 `schedule.json` の `time_jst` より優先します。ホストの現地時刻にかかわらず、期限・年初・通知の集計時刻・状態ファイルの日付には JST を使います。
+
+次は合成データ用の `schedule.json` です。`first_monday` は対象開始の月曜日です。日付・再試行間隔・出現回数・辞書は例であり、本番用の既定値はありません。
 
 ```json
 {
   "expected_email": "test@example.invalid",
   "first_monday": "2026-12-28",
-  "time_jst": "09:30",
   "retry_seconds": 300,
   "min_occurrences": 2,
   "domains": ["test.invalid"],
@@ -168,13 +169,27 @@ docker build -t gmail-audit:local .
 - 投稿前に `sending` をディスクに確定し、Slack の成功応答・チャンネル・投稿時刻の確認後に `sent` とします。送信後のタイムアウト、内部エラー、強制終了などで成否が不明なら自動再送しません。週が変わってもその週の履歴は残ります。Slack 側の閲覧権限は要求しません。
 - `sending` で停止した場合だけ、該当週の投稿を人が確認します。投稿済みなら `docker compose run --rm --no-deps audit-worker --reconcile YYYY-MM-DD sent`、未投稿と確認できた場合のみ末尾を `retry` にします。指定日は対象の月曜日です。コマンド自体は通信せず履歴を修正します。自動再試行は現在の対象週に限ります。
 
+### 通知専用 Bot のファイル配置
+
+専用 Bot の実インストールと認証情報の管理は Dot が担当します。ワーカーは Compose に固定された `AUDIT_SLACK_CHANNEL=C0CME3RHG2D` 以外の設定を検出すると、監査・送信を始めません。Slack 上の権限やチャンネル参加状況の確認はインストール担当の作業です。
+
+Linux ホストで、ワーカーと同じ UID の利用者が次を実行します。引数は `AUDIT_SETTINGS_DIR` と同じディレクトリだけです。次の例は既定の配置先で、ホストの Bash、GNU coreutils、Git を使用します。
+
+```bash
+scripts/install_audit_token.sh ./weekly-audit/settings
+```
+
+1. 端末に入力案内が出てから非表示の入力欄に Bot トークンを1行だけ入力します。自動化時は秘密管理ツールの出力を標準入力に直接渡せます。トークンをコマンド行、環境変数、`.env`、JSON、Git、チャットやログに書かないでください。入力記録のある端末では入力しません。
+2. スクリプトは所有者専用の設定ディレクトリ（0700）に `slack_bot_token`（0600）を作成します。Git 作業ツリー内では除外設定を確認します。既存のファイルやリンクを上書きしません。設定ディレクトリが既にある場合は所有者・権限を事前に確認します。
+3. コンテナからは読み取り専用です。ワーカーは自身の UID が所有する通常ファイル（0400 または 0600）だけを受け付けます。移設先でもファイル権限を保持し、同じ UID で読み取れることを確認します。内容の表示は不要です。
+
 ### 通知の前提と隔離試験
 
 本番には既存の Google OAuth 更新・Gmail 読み取り経路に加え、`https://slack.com/api/chat.postMessage` への HTTPS 接続と、対象チャンネルに参加して投稿できる Slack Bot（`chat:write`）が必要です。ユーザートークンは受け付けません。Webhook、Slack の履歴取得、LLM、外部スケジューラは使いません。Bot の新規作成、権限付与、実投稿、課金や本番起動はこの変更に含みません。
 
 本番の別途承認後に限り、入力・設定・状態を準備して `AUDIT_ENABLED=true` を設定し、`docker compose up -d --no-deps audit-worker` でワーカーだけを起動します。明示的に停止するには `docker compose stop audit-worker` を使います。
 
-隔離試験はローカルに用意した監査イメージ名を指定します。実設定を渡さずネットワークを無効にし、合成 Gmail とコンテナ内ループバックの模擬 Slack を使います。2回目は状態を別ディレクトリに移して再作成し、初回1件・移設後0件を検証します。
+隔離試験はローカルに用意した監査イメージ名を指定します。実設定を渡さずネットワークを無効にし、合成 Gmail とコンテナ内ループバックの模擬 Slack を使います。合成トークンの配置、Git 除外とログ非表示を検証します。UTC 設定で期限直前0件・期限到来1件、東京設定で再起動後0件、履歴を移設してロサンゼルス設定で同じ週0件・翌週1件を確認します。
 
 ```bash
 AUDIT_TEST_IMAGE=gmail-audit:local tests/compose_audit_smoke.sh

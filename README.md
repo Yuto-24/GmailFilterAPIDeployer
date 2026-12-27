@@ -333,7 +333,7 @@ docker compose run --rm --service-ports deployer run --defer-unconfirmed
 
 `-v`では失敗した操作・HTTPステータスまたは例外種別・待機秒数・試行回数を表示します。通常の読み取りの再試行は、計画別ログには保存しません。変更操作の復旧では、`api_error`、`reconciled_before_retry`、`reconciled_after_error`、`reconciliation_failed`を計画別ログへ保存します。フィルタの復旧イベントには操作名とstep、ラベル作成の復旧イベントには操作名とラベル名が付きます。stepや時刻が全イベントに付くわけではありません。
 
-逐次変更が再試行上限や照合失敗、再試行対象外のHTTPエラーで止まると、通常表示でも操作、試行数と上限、HTTPステータス（取得時）、例外種別、取得できたGoogleの理由コードを確認できます。`api_error`の`exception_type`と`reasons`は変更側、`reconciliation_failed`の`read_error`・`read_exception_type`・`read_reasons`は照合側です。理由は先頭25件のエラーから英字で始まる64文字以内の英数字・下線の識別子だけを抽出します。これらの診断に応答メッセージやヘッダーは含めません。
+逐次変更が再試行上限や照合失敗、再試行対象外のHTTPエラーで止まると、通常表示でも操作、試行数と上限、HTTPステータス（取得時）、例外種別、取得できたGoogleの理由コードを確認できます。`api_error`の`exception_type`と`reasons`は変更側、`reconciliation_failed`の`read_error`・`read_exception_type`・`read_reasons`は照合側です。理由はエラー一覧全体から英字で始まる64文字以内の英数字・下線の識別子だけを抽出し、重複を除いて先頭25種類まで表示・記録します。403の再試行判定にはこの表示上限を適用せず、不正な項目があれば再試行しません。これらの診断に応答メッセージやヘッダーは含めません。
 
 `run`の停止後は`local/run_pending.json`、Master XML、進捗ログを保持したまま、同じ`run`コマンドで実設定との照合と最終確認を経て再開します。`apply`で開始した場合は同じ承認済み計画と進捗ログで`apply`を再実行します。途中の状態から`plan`を作り直したり、進捗数を手で修正したりしないでください。
 

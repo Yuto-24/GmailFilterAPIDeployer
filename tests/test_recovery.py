@@ -340,6 +340,122 @@ class RecoveryTests(unittest.TestCase):
         self.assertRegex(self.output.getvalue(), r"STOP: .*filters.delete.*1/3.*HTTP 403.*domainPolicy")
         self.assertNotIn("private response", self.output.getvalue())
 
+    def check_permanent_stop_with_failed_readback(self, resource, method, operation, label):
+        pending = self.local / "run_pending.json"
+        d.save_json(pending, self.plan)
+        self.log = self.local / "logs" / (self.plan["approval_digest"] + ".json")
+        error = ApiError(403, "domainPolicy")
+        error.args = ("private write",)
+        calls = self.fail_first(resource, method, error=error)
+        read_error = ApiError(503, "serviceUnavailable")
+        read_error.args = ("private read",)
+        fetch = d.api_fetch
+        reads = []
+
+        def read(*args, **kwargs):
+            if calls:
+                reads.append(kwargs["retry_reads"])
+                raise read_error
+            return fetch(*args, **kwargs)
+
+        with patch.object(d, "get_client", return_value=(self.client, object())), \
+             patch.object(d, "account_email", return_value=self.plan["account"]), \
+             patch.object(d, "confirm_interactive", return_value=True), \
+             patch.object(d, "api_fetch", read), redirect_stderr(self.output):
+            self.assertEqual(d.main(["run", "--local-dir", str(self.local),
+                                     "--expected-email", self.plan["account"]]), 3)
+        self.assertEqual((len(calls), reads), (1, [False]))
+        self.sleeper.assert_not_called()
+        self.assertTrue(pending.exists())
+        stop = next(line for line in self.output.getvalue().splitlines() if "STOP:" in line)
+        for token in (label, "1/3", "HTTP 403", "domainPolicy", "HTTP 503", "serviceUnavailable", "同じMaster"):
+            self.assertIn(token, stop)
+        failure, = self.events("reconciliation_failed")
+        self.assertEqual((failure["operation"], failure["attempt"], failure["error"]),
+                         (operation, 1, "HTTP 403"))
+        self.assertEqual((failure["read_error"], failure["read_exception_type"], failure["read_reasons"]),
+                         ("HTTP 503", "ApiError", ["serviceUnavailable"]))
+        self.assertNotIn("private", stop + json.dumps(failure))
+
+    def test_permanent_filter_stop_with_failed_readback(self):
+        self.check_permanent_stop_with_failed_readback(FakeFilters, "delete", "delete_filter", "filters.delete")
+
+    def test_permanent_label_stop_with_failed_readback(self):
+        self.check_permanent_stop_with_failed_readback(FakeLabels, "create", "create_label", "labels.create")
+
+    def test_permanent_stop_with_readback_mismatch_keeps_validation_exit(self):
+        pending = self.local / "run_pending.json"
+        d.save_json(pending, self.plan)
+        self.log = self.local / "logs" / (self.plan["approval_digest"] + ".json")
+
+        def drift(fake):
+            fake.p.id_to_label["unexpected"] = "Unexpected"
+
+        calls = self.fail_first(FakeFilters, "delete", error=ApiError(403, "domainPolicy"), side_effect=drift)
+        with patch.object(d, "get_client", return_value=(self.client, object())), \
+             patch.object(d, "account_email", return_value=self.plan["account"]), \
+             patch.object(d, "confirm_interactive", return_value=True), redirect_stderr(self.output):
+            self.assertEqual(d.main(["run", "--local-dir", str(self.local),
+                                     "--expected-email", self.plan["account"]]), 2)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([call.args[0] for call in self.sleeper.call_args_list], [2, 5])
+        self.assertTrue(pending.exists())
+        self.assertRegex(self.output.getvalue(), r"STOP: .*filters.delete.*domainPolicy.*不一致")
+        failure, = self.events("reconciliation_failed")
+        self.assertEqual(failure["read_error"], "DeploymentError")
+
+    def test_permanent_create_after_retry_preserves_attempt_when_readback_fails(self):
+        denied = ApiError(403, "domainPolicy")
+        send = Mock(side_effect=[ApiError(500), denied])
+        fetch = d.api_fetch
+
+        def read(*args, **kwargs):
+            if send.call_count == 2:
+                raise TimeoutError("private read")
+            return fetch(*args, **kwargs)
+
+        with patch.object(FakeFilters, "create", return_value=Req(send)), \
+             patch.object(d, "api_fetch", read), self.assertRaises(ApiError) as stop:
+            self.deploy()
+        self.assertIs(stop.exception, denied)
+        self.assertIn("2/3", denied.mutation_stop)
+        self.assertIn("TimeoutError", denied.mutation_stop)
+        self.assertNotIn("private", denied.mutation_stop)
+        failure, = self.events("reconciliation_failed")
+        self.assertEqual((failure["operation"], failure["step"], failure["attempt"]), ("create_filter", 1, 2))
+        self.assertEqual(send.call_count, 2)
+        self.sleeper.assert_called_once_with(1.25)
+        self.deploy()
+        self.assert_complete()
+
+    def test_403_stop_reason_after_25_duplicate_rate_limits(self):
+        error = ApiError(403)
+        rows = [{"reason": "rateLimitExceeded"}] * 25 + [{"reason": "domainPolicy"}]
+        error.content = json.dumps({"error": {"errors": rows}}).encode()
+        calls = self.fail_first(FakeFilters, "delete", error=error)
+        with self.assertRaises(ApiError) as stop:
+            self.deploy()
+        self.assertIs(stop.exception, error)
+        self.assertEqual(len(calls), 1)
+        self.sleeper.assert_not_called()
+        self.assertEqual(self.events("api_error")[0]["reasons"], ["rateLimitExceeded", "domainPolicy"])
+        self.assertIn("domainPolicy", error.mutation_stop)
+        self.assertEqual(len(d.api_error_details(error)["errors"]), 25)
+        rows[-1] = {}
+        error.content = json.dumps({"error": {"errors": rows}}).encode()
+        self.assertFalse(d.transient_api_error(error))
+
+    def test_diagnostics_bound_distinct_reasons_and_reject_malformed_rows(self):
+        error = ApiError(403)
+        rows = [None, {}, {"reason": []}, {"reason": "private@invalid"}, {"reason": "a" * 65}]
+        rows += [{"reason": f"reason{i}"} for i in range(30)]
+        error.content = json.dumps({"error": {"errors": rows}}).encode()
+        fields, codes = d.recovery_diagnostic(error)
+        self.assertEqual(fields["reasons"], [f"reason{i}" for i in range(25)])
+        self.assertNotIn("private", codes)
+        self.assertNotIn("reason25", codes)
+        self.assertFalse(d.transient_api_error(error))
+
     def test_only_rate_limits_allow_403_write_retry(self):
         call = Mock(side_effect=[ApiError(403, "userRateLimitExceeded"), None])
         reconcile = Mock(return_value=(False, None))

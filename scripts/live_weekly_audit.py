@@ -50,15 +50,16 @@ def preflight(api, master, plan, account):
     return digest, rules, profile["historyId"], labels
 
 
+def indexed(api, keys, read_sets):
+    if read_sets is not None:
+        return read_sets(api, keys)
+    return {(q, lid): audit.strings(list(api.ids(q, label_id=lid))) for q, lid in keys}
+
+
 def capture_samples(api, labels, rules, trash_window, inbox_windows, *, read_sets=None):
-    """Keep each sample's membership before expanding to the Delete population."""
+    """Return the bounded snapshot and separate, complete mutable search results."""
     def search(query=None, *, label=None, limit=None):
         return audit.strings(list(islice(api.ids(query, label_id=label), limit)))
-
-    def indexed(keys):
-        if read_sets is None:
-            return {(q, lid): search(q, label=lid) for q, lid in keys}
-        return read_sets(api, keys)
 
     normal = search("-in:sent -in:drafts -in:spam -in:trash -in:chats", limit=1000)
     inbox = search(label="INBOX", limit=3000)
@@ -69,7 +70,8 @@ def capture_samples(api, labels, rules, trash_window, inbox_windows, *, read_set
 
     deletes = [rule for rule in rules if d.is_delete(rule)]
     queries = sorted(set(audit.query_names(deletes)))
-    hits = {q: ids for (q, _), ids in indexed([(q, None) for q in queries]).items()}
+    results = indexed(api, [(q, None) for q in queries], read_sets)
+    hits = {q: results[q, None] for q in queries}
     # A negative-only condition needs the whole mailbox as its universe.
     universe = (search() if any(not messages.search_spec(r)["all"] for r in deletes)
                 else set().union(*hits.values()))
@@ -86,7 +88,7 @@ def capture_samples(api, labels, rules, trash_window, inbox_windows, *, read_set
     # messages or projecting any headers, snippets or payloads.
     selected = [lid for lid, row in sorted(labels.items())
                 if row["type"] == "user" or lid in messages.EXCLUDED | {"INBOX"}]
-    memberships = indexed([(None, lid) for lid in selected if lid not in delete_labels])
+    memberships = indexed(api, [(None, lid) for lid in selected if lid not in delete_labels], read_sets)
     for lid in selected:
         row = labels[lid]
         kind = row["type"]
@@ -97,24 +99,26 @@ def capture_samples(api, labels, rules, trash_window, inbox_windows, *, read_set
              and all("INBOX" in rows[mid]["system"] for mid in inbox)
              and all("TRASH" in rows[mid]["system"] for mid in trash),
              "標本とラベルの対応が一致しません")
-    # Relative dates can change matching IDs even with a stable history cursor.
-    # Compare the full hit sets before restricting them to the final population.
-    mutable = [(q, None) for q in queries if messages._mutable_search(q)]
-    for (query, _), members in indexed(mutable).items():
-        d.demand(members == hits[query], "取得中にDelete条件の検索結果が変わりました")
-    return {"messages": list(rows.values()),
-            "periods": {key: sorted(group) for key, group in periods.items()},
-            "query_hits": {q: sorted(group & ids) for q, group in hits.items()}}
+    mutable = {(q, None): frozenset(hits[q]) for q in queries if messages._mutable_search(q)}
+    snapshot = {"messages": list(rows.values()),
+                "periods": {key: sorted(group) for key, group in periods.items()},
+                "query_hits": {q: sorted(group & ids) for q, group in hits.items()}}
+    return snapshot, mutable
 
 
 def collect(api, master, plan, account, trash_window, inbox_windows, *, analyze=None, read_sets=None):
     plan_hash = d.file_hash(plan)
     digest, rules, start, labels = preflight(api, master, plan, account)
-    options = {} if read_sets is None else {"read_sets": read_sets}
-    snapshot = capture_samples(api, labels, rules, trash_window, inbox_windows, **options)
+    snapshot, mutable = capture_samples(api, labels, rules, trash_window, inbox_windows,
+                                        read_sets=read_sets)
     snapshot["master_sha256"] = digest
     result = analyze(snapshot, rules) if analyze else (snapshot, rules)
     verify(api, labels, rules)
+    # Relative dates can drift during proposal searches without a history event.
+    # Compare the full sets, including matches outside the snapshot.
+    if mutable:
+        d.demand(indexed(api, list(mutable), read_sets) == mutable,
+                 "取得中にDelete条件の検索結果が変わりました")
     d.demand(api.labels() == labels and api.history_start() == start
              and d.file_hash(master) == digest and d.file_hash(plan) == plan_hash,
              "取得中にラベル定義・履歴・Master・配備記録が変わりました")

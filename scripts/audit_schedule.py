@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 import fcntl
 import json
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
+from uuid import uuid4
 
 JST = timezone(timedelta(hours=9))
 CHANNEL = "C0CME3RHG2D"
@@ -44,10 +46,18 @@ def exclusive(root):
         yield True
 
 
-def record(root, week, phase, retry_at=0):
+@dataclass(frozen=True)
+class Status:
+    phase: str
+    retry_at: float = 0
+    audit_id: str | None = None
+    attempt_id: str | None = None
+
+
+def record(root, week, state):
     # fsync both the contents and the rename, especially before the remote call.
     with NamedTemporaryFile(dir=root, mode="w", delete=False) as tmp:
-        json.dump({"week": week.isoformat(), "phase": phase, "retry_at": retry_at}, tmp)
+        json.dump({"week": week.isoformat(), **asdict(state)}, tmp)
         tmp.flush()
         os.fsync(tmp.fileno())
     os.replace(tmp.name, root / f"{week}.json")
@@ -61,18 +71,28 @@ def record(root, week, phase, retry_at=0):
 def status(root, week):
     path = root / f"{week}.json"
     if not path.exists():
-        return "pending", 0
+        return Status("pending")
     row = json.loads(path.read_text())
     if row["week"] != week.isoformat() or row["phase"] not in {"sent", "sending", "retry", "auditing"}:
         raise ValueError("週次履歴が不正です")
-    return row["phase"], row["retry_at"]
+    # Legacy sent/sending records still suppress delivery. Never invent an ID
+    # for a post which has already left the process.
+    state = Status(row["phase"], row["retry_at"], row.get("audit_id"), row.get("attempt_id"))
+    for value in (state.audit_id, state.attempt_id):
+        if value is not None and not re.fullmatch(r"[0-9A-F]{32}", value):
+            raise ValueError("週次履歴のIDが不正です")
+    return state
 
 
-def reconcile(root, week, delivered):
+def reconcile(root, week, audit_id, attempt_id, delivered):
     with exclusive(root) as locked:
-        if not locked or status(root, week)[0] != "sending":
-            raise ValueError("送信結果が未確定の週のみ指定できます")
-        record(root, week, "sent" if delivered else "retry")
+        if not locked:
+            raise ValueError("別の処理が履歴を使用中です")
+        state = status(root, week)
+        if (state.phase != "sending" or not audit_id or not attempt_id
+                or state.audit_id != audit_id or state.attempt_id != attempt_id):
+            raise ValueError("未確定の送信試行と一致しません")
+        record(root, week, replace(state, phase="sent" if delivered else "retry"))
 
 
 def deliver(token, text):
@@ -127,24 +147,28 @@ def tick(root: Path, config, audit, send, clock):
         week = due(now, config)
         if week is None:
             return "pending"
-        phase, retry_at = status(root, week)
-        if phase in ("sent", "sending") or retry_at > now.timestamp():
-            return phase
-        record(root, week, "auditing")
+        state = status(root, week)
+        if state.phase in ("sent", "sending") or state.retry_at > now.timestamp():
+            return state.phase
+        # Each account has its own state directory. Keep one random audit ID
+        # per week through retries, independent of the mailbox and its contents.
+        state = Status("auditing", audit_id=state.audit_id or uuid4().hex.upper())
+        record(root, week, state)
         try:
             text = audit(week, now)
             if due(clock(), config) != week:
                 return "expired"
         except Exception:
-            record(root, week, "retry", clock().timestamp() + delay)
+            record(root, week, replace(state, phase="retry", retry_at=clock().timestamp() + delay))
             return "retry"
-        record(root, week, "sending")
+        state = replace(state, phase="sending", attempt_id=uuid4().hex.upper())
+        record(root, week, state)
         try:
-            wait = send(text)
+            wait = send(f"{text}\n\n監査ID {state.audit_id} ／ 試行ID {state.attempt_id}")
         except Exception:
             return "sending"
         if wait is None:
-            record(root, week, "sent")
+            record(root, week, replace(state, phase="sent"))
             return "sent"
-        record(root, week, "retry", clock().timestamp() + max(delay, wait))
+        record(root, week, replace(state, phase="retry", retry_at=clock().timestamp() + max(delay, wait)))
         return "retry"

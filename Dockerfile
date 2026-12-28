@@ -16,6 +16,10 @@ COPY gmail_message_reclassifier.py /app/gmail_message_reclassifier.py
 COPY scripts/weekly_audit.py /app/scripts/weekly_audit.py
 COPY scripts/live_weekly_audit.py /app/scripts/live_weekly_audit.py
 COPY scripts/audit_proposals.py scripts/audit_schedule.py scripts/audit_worker.py /app/scripts/
+# File mount points make Docker reject a directory passed as a worker input.
+RUN mkdir -p /input /settings /run/secrets \
+    && touch /input/message_token.json /input/run_plan.json /input/master.xml \
+             /settings/schedule.json /run/secrets/slack_bot_token
 USER app
 
 ENTRYPOINT ["python", "/app/gmail_filter_deployer.py"]

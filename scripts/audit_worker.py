@@ -115,7 +115,7 @@ def report(week, now, counts, proposals):
 
 def run_audit(config, week, now):
     audit_proposals.dictionaries(config)
-    master = d.select_master(INPUT)
+    master = INPUT / "master.xml"
     plan = INPUT / "run_plan.json"
     api = live.reader(INPUT / "message_token.json")
     end = int(now.timestamp())
@@ -127,13 +127,11 @@ def run_audit(config, week, now):
         proposals = audit_proposals.generate(api, snapshot, rules, config)
         return report(week, now, live.counts(snapshot, rules, set()), proposals)
 
-    text = live.collect(api, master, plan, config["expected_email"],
+    return live.collect(api, master, plan, config["expected_email"],
                         window(now - timedelta(days=7)),
                         [window(now - timedelta(days=30)), window(now.replace(
                             month=1, day=1, hour=0, minute=0, second=0, microsecond=0))],
                         analyze=analyze, read_sets=read_sets)
-    d.demand(d.select_master(INPUT) == master, "Masterが変更されました")
-    return text
 
 
 def read_bot_token(path):
@@ -183,15 +181,15 @@ def cycle(clock=lambda: datetime.now(schedule.JST), *, cache=None):
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--daemon", action="store_true")
-    parser.add_argument("--reconcile", nargs=2, metavar=("MONDAY", "sent|retry"))
+    parser.add_argument("--reconcile", nargs=4, metavar=("MONDAY", "AUDIT_ID", "ATTEMPT_ID", "sent|retry"))
     args = parser.parse_args(argv)
     logging.disable(logging.CRITICAL)
     os.umask(0o077)
     if args.reconcile:
-        day, action = args.reconcile
+        day, audit_id, attempt_id, action = args.reconcile
         if action not in ("sent", "retry"):
             return 2
-        schedule.reconcile(STATE, schedule.monday(day), action == "sent")
+        schedule.reconcile(STATE, schedule.monday(day), audit_id, attempt_id, action == "sent")
         return 0
     if os.environ.get("AUDIT_ENABLED") != "true":
         print("weekly audit disabled")

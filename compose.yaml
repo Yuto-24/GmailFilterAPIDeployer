@@ -44,14 +44,26 @@ services:
       AUDIT_SLACK_CHANNEL: "C0CME3RHG2D"
     volumes:
       - type: bind
-        source: ${AUDIT_INPUT_DIR:-./local}
-        target: /input
+        source: ${AUDIT_INPUT_DIR:-./local}/message_token.json
+        target: /input/message_token.json
         read_only: true
         bind:
           create_host_path: false
       - type: bind
-        source: ${AUDIT_SETTINGS_DIR:-./weekly-audit/settings}
-        target: /settings
+        source: ${AUDIT_INPUT_DIR:-./local}/run_plan.json
+        target: /input/run_plan.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AUDIT_MASTER_FILE:-${AUDIT_INPUT_DIR:-./local}/masters/master.xml}
+        target: /input/master.xml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AUDIT_SETTINGS_DIR:-./weekly-audit/settings}/schedule.json
+        target: /settings/schedule.json
         read_only: true
         bind:
           create_host_path: false

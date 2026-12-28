@@ -97,8 +97,30 @@ class LiveTests(unittest.TestCase):
     def test_negative_only_rule_uses_all_mail(self):
         self.hits[None, None] = ["archive", "excluded"]
         rule = d.canonical_template(d.build_template({"doesNotHaveTheWord": "keep", "label": "Action/Delete"}))
-        result = live.capture_samples(self.api, self.api.labels(), [rule], "after:1 before:2", [])
+        result, _ = live.capture_samples(self.api, self.api.labels(), [rule], "after:1 before:2", [])
         self.assertEqual(result["periods"]["delete_matches"], ["archive"])
+
+    def test_relative_hits_rechecked_after_analysis_including_outside_sample(self):
+        write_xml(self.master, [{"hasTheWord": "older_than:7d", "label": "Action/Delete"}])
+        d.save_json(self.plan, {"account": ACCOUNT, "target_sha256": d.file_hash(self.master)})
+        query = "(older_than:7d)"
+        self.live["filter"][0]["criteria"] = {"query": query}
+
+        def collect(changed):
+            self.hits[query, None] = []
+
+            def analyze(snapshot, rules):
+                self.assertEqual(snapshot["periods"]["delete_matches"], [])
+                self.hits[query, None] = changed
+                return "aggregate and proposals"
+
+            return live.collect(self.api, self.master, self.plan, ACCOUNT,
+                                "after:1 before:2", [], analyze=analyze)
+
+        self.assertEqual(collect([]), "aggregate and proposals")
+        for changed in (["trash", "covered"], ["outside-sample"]):
+            with self.subTest(changed=changed), self.assertRaisesRegex(d.DeploymentError, "検索結果"):
+                collect(changed)
 
     def test_filter_drift_or_wrong_profile_precedes_search(self):
         with self.assertRaises(d.DeploymentError):
@@ -120,7 +142,7 @@ class LiveTests(unittest.TestCase):
         labels = self.api.labels.return_value
         for change in ("history", "labels", "filter", "plan", "master"):
             with self.subTest(change=change):
-                def alter(*args):
+                def alter(*args, **kwargs):
                     if change == "history":
                         self.api.history_start.return_value = "43"
                     if change == "labels":
@@ -130,7 +152,7 @@ class LiveTests(unittest.TestCase):
                     if change in ("master", "plan"):
                         with getattr(self, change).open("ab") as f:
                             f.write(b" ")
-                    return {}
+                    return {}, {}
 
                 with patch.object(live, "capture_samples", side_effect=alter), \
                         patch.object(self, "live", deepcopy(self.live)), self.assertRaises(d.DeploymentError):

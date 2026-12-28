@@ -123,7 +123,7 @@ class ScheduleTests(unittest.TestCase):
         with schedule.exclusive(self.state):
             self.assertEqual(self.run_tick(), "busy")
         self.audit.assert_not_called()
-        schedule.record(self.state, MONDAY, "auditing")
+        schedule.record(self.state, MONDAY, schedule.Status("auditing"))
         self.assertEqual(self.run_tick(), "sent")
         self.send.assert_called_once()
 
@@ -144,7 +144,8 @@ class ScheduleTests(unittest.TestCase):
         self.send.assert_not_called()
         self.now += timedelta(seconds=81)
         self.assertEqual(self.run_tick(), "sent")
-        self.send.assert_called_once_with("ok")
+        self.send.assert_called_once()
+        self.assertTrue(self.send.call_args.args[0].startswith("ok\n"))
         clock = Mock(side_effect=[self.now + timedelta(weeks=i) for i in (1, 2)])
         self.assertEqual(schedule.tick(self.state, CONFIG, lambda *_: "old", self.send, clock), "expired")
         self.send.assert_called_once()
@@ -154,11 +155,62 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(self.run_tick(), "sending")
         self.assertEqual(self.run_tick(), "sending")
         self.send.assert_called_once()
-        schedule.reconcile(self.state, MONDAY, True)
+        state = schedule.status(self.state, MONDAY)
+        schedule.reconcile(self.state, MONDAY, state.audit_id, state.attempt_id, True)
         self.assertEqual(self.run_tick(), "sent")
         with self.assertRaises(ValueError):
-            schedule.reconcile(self.state, MONDAY, False)
+            schedule.reconcile(self.state, MONDAY, state.audit_id, state.attempt_id, False)
         self.send.assert_called_once()
+
+    def test_stale_confirmation_cannot_release_or_confirm_later_attempt(self):
+        self.send.side_effect = TimeoutError()
+        self.assertEqual(self.run_tick(), "sending")
+        first = schedule.status(self.state, MONDAY)
+        args = ["--reconcile", str(MONDAY), first.audit_id, first.attempt_id]
+        with patch.object(worker, "STATE", self.state):
+            self.assertEqual(worker.main([*args, "retry"]), 0)
+            self.assertEqual(self.run_tick(), "sending")
+            second = schedule.status(self.state, MONDAY)
+            self.assertEqual(second.audit_id, first.audit_id)
+            self.assertNotEqual(second.attempt_id, first.attempt_id)
+            for action in ("sent", "retry"):
+                with self.assertRaises(ValueError):
+                    worker.main([*args, action])
+                self.assertEqual(schedule.status(self.state, MONDAY), second)
+            self.assertEqual(self.run_tick(), "sending")
+            self.assertEqual(self.send.call_count, 2)
+            self.assertEqual(worker.main([*args[:3], second.attempt_id, "sent"]), 0)
+        self.assertEqual(self.run_tick(), "sent")
+        self.assertEqual(self.send.call_count, 2)
+
+    def test_same_report_and_shared_channel_have_distinct_receipts(self):
+        self.send.side_effect = TimeoutError()
+        self.assertEqual(self.run_tick(), "sending")
+        first = schedule.status(self.state, MONDAY)
+        second_root = self.state / "other"
+        second_root.mkdir()
+        config = dict(CONFIG, expected_email="other@example.invalid")
+        self.assertEqual(schedule.tick(second_root, config, self.audit, self.send, lambda: NOW), "sending")
+        second = schedule.status(second_root, MONDAY)
+        self.assertNotEqual(first.audit_id, second.audit_id)
+        self.assertNotEqual(first.attempt_id, second.attempt_id)
+        for call, state in zip(self.send.call_args_list, (first, second)):
+            self.assertEqual(call.args[0], f"transient\n\n監査ID {state.audit_id} ／ 試行ID {state.attempt_id}")
+        for attempt in (first.attempt_id, second.attempt_id):
+            with self.assertRaises(ValueError):
+                schedule.reconcile(second_root, MONDAY, first.audit_id, attempt, True)
+        self.assertEqual(schedule.status(second_root, MONDAY), second)
+
+    def test_legacy_sent_and_uncertain_records_never_automatically_repeat(self):
+        for phase in ("sent", "sending"):
+            old = dict(week=str(MONDAY), phase=phase, retry_at=0)
+            path = self.state / f"{MONDAY}.json"
+            path.write_text(json.dumps(old))
+            self.assertEqual(self.run_tick(), phase)
+            with self.assertRaises(ValueError):
+                schedule.reconcile(self.state, MONDAY, None, None, False)
+            self.assertEqual(json.loads(path.read_text()), old)
+        self.send.assert_not_called()
 
     def test_corrupt_history_is_not_treated_as_fresh(self):
         (self.state / f"{MONDAY}.json").write_text("{}")
@@ -169,6 +221,7 @@ class ScheduleTests(unittest.TestCase):
 
 class FakeGmail:
     def __init__(self):
+        self.criteria = {"from": "ads@example.invalid"}
         self.data = {
             (None, "INBOX"): ["n1", "n2"], (None, "TRASH"): ["d1", "d2", "old"],
             (None, "type"): ["d1", "d2"], (None, "existing"): [],
@@ -202,7 +255,7 @@ class FakeGmail:
         if kind == "getProfile":
             return {"historyId": "123", "emailAddress": CONFIG["expected_email"]}
         assert kind == "filters.list"
-        return {"filter": [{"criteria": {"from": "ads@example.invalid"},
+        return {"filter": [{"criteria": self.criteria,
                             "action": {"addLabelIds": ["existing"]}}]}
 
     def history_start(self):
@@ -231,7 +284,7 @@ class FakeGmail:
 class ProposalTests(unittest.TestCase):
     def setUp(self):
         self.api = FakeGmail()
-        self.snapshot = live.capture_samples(self.api, self.api.labels(), [], "after:1", [])
+        self.snapshot, _ = live.capture_samples(self.api, self.api.labels(), [], "after:1", [])
 
     def generate(self, rules=(), config=CONFIG):
         return proposals.generate(self.api, self.snapshot, rules, config)
@@ -337,6 +390,39 @@ class TokenTests(unittest.TestCase):
 
 
 class IntegratedTests(unittest.TestCase):
+    def test_batched_search_drift_discards_report_and_candidates_before_cache_or_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            master = root / "master.xml"
+            write_xml(master, [{"hasTheWord": "older_than:7d", "label": "Action/Delete"}])
+            live.d.save_json(root / "run_plan.json", {"account": CONFIG["expected_email"],
+                                                     "target_sha256": live.d.file_hash(master)})
+            live.d.save_json(root / "schedule.json", CONFIG)
+            api = FakeGmail()
+            query = "(older_than:7d)"
+            api.criteria = {"query": query}
+            cache = {}
+            generate = proposals.generate
+
+            def drift(*args):
+                result = generate(*args)
+                api.data[query, None] = ["d1", "d2"]
+                return result
+
+            with patch.multiple(worker, STATE=root, INPUT=root, SETTINGS=root), \
+                    patch.object(worker, "read_bot_token", return_value="synthetic"), \
+                    patch.object(live, "reader", return_value=api), patch("time.sleep"), \
+                    patch.object(proposals, "generate", side_effect=drift), \
+                    patch.object(worker, "report", wraps=worker.report) as report, \
+                    patch.object(schedule, "deliver") as send:
+                self.assertEqual(worker.cycle(lambda: NOW, cache=cache), "retry")
+                self.assertEqual(report.call_args.args[2]["delete_matches"], 0)
+                self.assertEqual(len(report.call_args.args[3]), 2)
+                self.assertEqual(sum(r.get("q") == query for r in api.requests), 2)
+                send.assert_not_called()
+                self.assertEqual(cache, {})
+                self.assertIsNone(schedule.status(root, MONDAY).attempt_id)
+
     def test_missing_secret_never_uses_old_settings_token(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -365,12 +451,15 @@ class IntegratedTests(unittest.TestCase):
                 self.assertEqual(worker.cycle(lambda: NOW + timedelta(seconds=100), cache=cache), "sent")
                 generate.assert_called_once()
                 self.assertEqual(send.call_count, 2)
+                first, second = [call.args[1] for call in send.call_args_list]
+                self.assertEqual(first.split("試行ID")[0], second.split("試行ID")[0])
+                self.assertNotEqual(first, second)
                 self.assertEqual(cache, {})
 
     def test_weekly_flow(self):
         with tempfile.TemporaryDirectory() as tmp, mock_slack() as posts:
             root = Path(tmp)
-            master = root / "mailFilters_v1.0.0_master.xml"
+            master = root / "master.xml"
             write_xml(master, [{"from": "ads@example.invalid", "label": "Action/Delete"}])
             live.d.save_json(root / "run_plan.json", {"account": CONFIG["expected_email"],
                                                      "target_sha256": live.d.file_hash(master)})
@@ -385,6 +474,11 @@ class IntegratedTests(unittest.TestCase):
                 self.assertEqual(worker.cycle(lambda: NOW), "sent")
             self.assertEqual(len(posts), 1)
             self.assertEqual(posts[0]["channel"], "C0CME3RHG2D")
+            state = schedule.status(root, MONDAY)
+            self.assertRegex(state.audit_id, "^[0-9A-F]{32}$")
+            self.assertRegex(state.attempt_id, "^[0-9A-F]{32}$")
+            self.assertIn(f"監査ID {state.audit_id} ／ 試行ID {state.attempt_id}", posts[0]["text"])
+            self.assertLess(posts[0]["text"].index("*結論"), posts[0]["text"].index("監査ID"))
             self.assertIn("D1 P1 Action/Delete（標本 2件、全期間 3件）", posts[0]["text"])
             self.assertIn("D1 P2 Type（標本 2件、全期間 2件）", posts[0]["text"])
             for private in ["test.invalid", "xoxb", "weekly", "n1", "d2", "Social", "Shopping"]:
@@ -433,5 +527,6 @@ class DeliveryTests(unittest.TestCase):
                 self.assertEqual(schedule.tick(Path(tmp), CONFIG, lambda *_: "aggregate",
                                                lambda _: self.response(), lambda: instant), "sending")
             post.assert_called_once()
-            schedule.reconcile(Path(tmp), MONDAY, False)
-            self.assertEqual(schedule.status(Path(tmp), MONDAY)[0], "retry")
+            state = schedule.status(Path(tmp), MONDAY)
+            schedule.reconcile(Path(tmp), MONDAY, state.audit_id, state.attempt_id, False)
+            self.assertEqual(schedule.status(Path(tmp), MONDAY).phase, "retry")

@@ -24,3 +24,55 @@ services:
     read_only: true
     volumes:
       - ./tests/fixtures/weekly_audit:/fixtures:ro
+
+  audit-worker:
+    profiles: ["scheduled-audit"]
+    secrets:
+      - slack_bot_token
+    build: .
+    init: true
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    entrypoint: ["python", "-m", "scripts.audit_worker"]
+    command: ["--daemon"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      AUDIT_ENABLED: "${AUDIT_ENABLED:-false}"
+      AUDIT_TIME_JST: "${AUDIT_TIME_JST:-07:00}"
+      AUDIT_SLACK_CHANNEL: "C0CME3RHG2D"
+    volumes:
+      - type: bind
+        source: ${AUDIT_INPUT_DIR:-./local}/message_token.json
+        target: /input/message_token.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AUDIT_INPUT_DIR:-./local}/run_plan.json
+        target: /input/run_plan.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AUDIT_MASTER_FILE:-${AUDIT_INPUT_DIR:-./local}/masters/master.xml}
+        target: /input/master.xml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AUDIT_SETTINGS_DIR:-./weekly-audit/settings}/schedule.json
+        target: /settings/schedule.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AUDIT_STATE_DIR:-./weekly-audit/state}
+        target: /state
+        bind:
+          create_host_path: false
+
+secrets:
+  slack_bot_token:
+    file: "${AUDIT_SLACK_TOKEN_FILE:-${HOME}/.config/gmail-notifications/slack-bot-token}"

@@ -23,3 +23,9 @@ A set of IDs changed since the initial cursor cannot establish that a later reco
 ## Limits
 
 Evidence is from the synthetic Gmail API; it does not establish live search-index latency or production performance. A v1 checkpoint lacks per-ID dispositions and cannot be upgraded by guessing missing states. Keep its backups and use the documented explicit reset. Finished immutable plans retain their existing schema.
+
+## Read-only audit reuse (Issue #39)
+
+The same mutable-query check applies before publishing audit counts. A new match outside the original samples can be lost if both result sets are intersected with the original population before comparison. Compare the complete ID sets for mutable Delete queries first, even when the history cursor is unchanged. The [synthetic search drift test](../../../tests/test_live_weekly_audit.py) adds an out-of-sample hit without changing history. This check detects observed drift between reads and cannot guarantee Gmail index freshness.
+
+At `ca11d2d` this comparison finished before the candidate searches. A relative date boundary crossed during analysis let both stale counts and a proposal escape. Keep the initial complete sets separate from the bounded snapshot until analysis finishes. The [sequential regression](../../../tests/test_live_weekly_audit.py) covers changes inside and outside the sample. The [batched worker regression](../../../tests/test_audit_worker.py) confirms a changed result reaches neither delivery nor the retry cache.

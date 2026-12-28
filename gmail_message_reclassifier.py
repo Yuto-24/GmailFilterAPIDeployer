@@ -221,11 +221,13 @@ class Gmail:
                 "システムラベルの種別が不正です")
         return result
 
-    def ids(self, query=None):
+    def ids(self, query=None, *, label_id=None):
         token, seen = None, set()
         while True:
             args = {"userId": "me", "includeSpamTrash": True, "maxResults": 500,
                     "fields": "messages(id,threadId),nextPageToken"}
+            if label_id is not None:
+                args["labelIds"] = [label_id]
             if query is not None:
                 args["q"] = query
             if token:

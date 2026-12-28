@@ -70,26 +70,46 @@ def read_sets(api, keys):
 
 def report(week, now, counts, proposals):
     def line(title, group):
-        return (f"{title} {group['count']}件 ／ Typeなし {group['type_gaps']}件"
-                f" ／ 未ラベル {group['unlabeled']}件")
+        return (f"• {title}：{group['count']:,}件"
+                f"（Typeなし {group['type_gaps']:,}件、未ラベル {group['unlabeled']:,}件）")
 
     month, year = counts["inbox_periods"]
+    missing = counts["delete_missing_non_trash"]
+    conflicts = counts["delete_conflicts"]["delete_needs_review"]
+    conclusion = "確認対象あり" if proposals or missing or conflicts else "今回の変更提案なし"
     lines = [
-        f"Gmail 週次監査 {week} 取得 {now:%Y-%m-%d %H:%M} JST",
-        line("通常受信", counts["normal"]), line("Inbox", counts["inbox"]),
-        line("Inbox 30日", month), line("Inbox 年初以降", year),
-        f"標本重複 {counts['sample_overlap']}件",
-        f"Trash 7日 {counts['trash']['count']}件 ／ 未カバー {counts['uncovered_trash']}件"
-        f" ／ 条件一致・未付与 {counts['trash_missing_delete']}件",
-        f"Delete 条件一致 {counts['delete_matches']}件 ／ ラベルあり {counts['delete_label']}件"
-        f" ／ Trash 外の未付与 {counts['delete_missing_non_trash']}件"
-        f" ／ NeedsReview 競合 {counts['delete_conflicts']['delete_needs_review']}件",
-        f"追加候補 {len(proposals)}件（変更なし）",
+        f"*Gmail 週次監査｜{week}*",
+        f"取得：{now:%Y-%m-%d %H:%M} JST",
+        "",
+        f"*結論：{conclusion}*",
+        f"• 追加候補 {len(proposals)}件",
+        f"• ゴミ箱外のDeleteラベル適用漏れ {missing:,}件",
+        f"• NeedsReviewとの競合 {conflicts:,}件",
+        "フィルタ・メールは変更していません。",
     ]
-    for item in proposals:
-        kind = "Action/Delete" if item.delete else "Type"
-        lines.append(f"D{item.domain_number} P{item.pattern_number} {kind} "
-                     f"標本 {item.sample}件 ／ 全期間 {item.total}件")
+    if proposals:
+        lines.extend(("", "*追加候補*"))
+        for item in proposals:
+            kind = "Action/Delete" if item.delete else "Type"
+            lines.append(f"• D{item.domain_number} P{item.pattern_number} {kind}"
+                         f"（標本 {item.sample:,}件、全期間 {item.total:,}件）")
+    lines.extend((
+        "",
+        "*未分類メール*",
+        line("通常受信", counts["normal"]),
+        line("Inbox", counts["inbox"]),
+        line("Inbox 直近30日", month),
+        line("Inbox 年初以降", year),
+        "",
+        "*Delete関連*",
+        f"• Trash直近7日：{counts['trash']['count']:,}件",
+        f"  - 既存条件で未カバー {counts['uncovered_trash']:,}件",
+        f"  - 条件一致・ラベルなし {counts['trash_missing_delete']:,}件",
+        f"• Delete条件一致 {counts['delete_matches']:,}件"
+        f"（ラベルあり {counts['delete_label']:,}件）",
+        "",
+        f"通常受信とInboxの標本重複：{counts['sample_overlap']:,}件",
+    ))
     return "\n".join(lines)
 
 

@@ -23,6 +23,29 @@ CONFIG = dict(expected_email="test@example.invalid", first_monday=str(MONDAY),
                         {"terms": ["order"], "label": "Type/Shopping"}])
 
 
+class ReportTests(unittest.TestCase):
+    def test_report_prioritizes_action_and_separates_counts(self):
+        group = {"count": 4, "type_gaps": 2, "unlabeled": 1}
+        counts = {
+            "normal": group, "inbox": group,
+            "inbox_periods": [group, group], "sample_overlap": 3,
+            "trash": {"count": 8}, "uncovered_trash": 5,
+            "trash_missing_delete": 2, "delete_matches": 11, "delete_label": 6,
+            "delete_missing_non_trash": 0,
+            "delete_conflicts": {"delete_needs_review": 0},
+        }
+        text = worker.report(MONDAY, NOW, counts, [])
+        self.assertIn("*結論：今回の変更提案なし*", text)
+        self.assertLess(text.index("追加候補 0件"), text.index("*未分類メール*"))
+        self.assertIn("既存条件で未カバー 5件", text)
+        self.assertIn("条件一致・ラベルなし 2件", text)
+        counts["delete_missing_non_trash"] = 1
+        self.assertIn("*結論：確認対象あり*", worker.report(MONDAY, NOW, counts, []))
+        candidate = Mock(delete=True, domain_number=1, pattern_number=2, sample=3, total=9)
+        text = worker.report(MONDAY, NOW, counts, [candidate])
+        self.assertLess(text.index("D1 P2 Action/Delete"), text.index("*未分類メール*"))
+
+
 class ScheduleTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -362,8 +385,8 @@ class IntegratedTests(unittest.TestCase):
                 self.assertEqual(worker.cycle(lambda: NOW), "sent")
             self.assertEqual(len(posts), 1)
             self.assertEqual(posts[0]["channel"], "C0CME3RHG2D")
-            self.assertIn("D1 P1 Action/Delete 標本 2件 ／ 全期間 3件", posts[0]["text"])
-            self.assertIn("D1 P2 Type 標本 2件 ／ 全期間 2件", posts[0]["text"])
+            self.assertIn("D1 P1 Action/Delete（標本 2件、全期間 3件）", posts[0]["text"])
+            self.assertIn("D1 P2 Type（標本 2件、全期間 2件）", posts[0]["text"])
             for private in ["test.invalid", "xoxb", "weekly", "n1", "d2", "Social", "Shopping"]:
                 self.assertNotIn(private, posts[0]["text"])
             self.assertTrue(any("pageToken" in r for r in api.requests))

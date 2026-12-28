@@ -205,6 +205,17 @@ def timed_operation(label: str, call, verbose: bool = False, *, api_kind=None,
 API_RETRY_DELAYS_SECONDS = (1, 2)
 RECOVERY_STOP = ("保留計画・進捗ログを保持して停止しました。Gmail実設定を確認し、"
                  "同じMasterで run を再実行して再開してください。planの作り直しは不要です。")
+MUTATION_STOP = ("保留計画・進捗ログを保持して停止しました。原因とGmail実設定を確認後、同じMasterで"
+                 "元の run または apply（同じ計画・進捗ログを指定）を再実行してください。planの作り直しは不要です。")
+
+
+def api_error_rows(exc: Exception) -> list:
+    """Keep all rows, including malformed entries that disqualify a 403 retry."""
+    try:
+        rows = json.loads(exc.content)["error"]["errors"]
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        return []
+    return rows if isinstance(rows, list) else []
 
 
 def transient_api_error(exc: Exception) -> bool:
@@ -213,12 +224,9 @@ def transient_api_error(exc: Exception) -> bool:
         if status in (500, 502, 503, 504, 429):
             return True
         if status == 403:
-            try:
-                errors = json.loads(exc.content)["error"]["errors"]
-                reasons = {entry["reason"] for entry in errors}
-                return bool(reasons) and reasons <= {"rateLimitExceeded", "userRateLimitExceeded"}
-            except (AttributeError, KeyError, TypeError, ValueError):
-                return False
+            rows = api_error_rows(exc)
+            retryable = ("rateLimitExceeded", "userRateLimitExceeded")
+            return bool(rows) and all(isinstance(row, dict) and row.get("reason") in retryable for row in rows)
         return False
     # Do not classify arbitrary OSError/programming/auth errors as transient.
     if isinstance(exc, (TimeoutError, ConnectionError, http.client.IncompleteRead,
@@ -256,9 +264,31 @@ def api_error_details(exc: Exception) -> dict:
                 details["errors"] = [{k: value[:4096] for k in ("reason", "domain", "message")
                                       if isinstance(value := row.get(k), str)}
                                      for row in errors[:25] if isinstance(row, dict)]
-    except (AttributeError, TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError, RecursionError):
         pass
     return details
+
+
+def recovery_diagnostic(exc: Exception) -> tuple[dict, str]:
+    """Only expose bounded reason identifiers, never response messages or headers."""
+    reasons = []
+    for row in api_error_rows(exc):
+        reason = row.get("reason") if isinstance(row, dict) else None
+        if isinstance(reason, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", reason) and reason not in reasons:
+            reasons.append(reason)
+            if len(reasons) == 25:
+                break
+    code, exception_type = api_error_code(exc), type(exc).__name__
+    codes = dict.fromkeys([code, exception_type, *reasons])
+    return {"error": code, "exception_type": exception_type, "reasons": reasons}, " / ".join(codes)
+
+
+def record_reconciliation_failure(record, details, read_exc):
+    """Use the same restricted read diagnostics for transient and permanent write errors."""
+    fields, codes = recovery_diagnostic(read_exc)
+    record({"kind": "reconciliation_failed", **details,
+            **{"read_" + key: value for key, value in fields.items()}})
+    return f"照合失敗（{codes}）。"
 
 
 def retry_wait(label: str, attempt: int, exc: Exception, verbose: bool) -> None:
@@ -294,23 +324,31 @@ def recover_mutation(label: str, call, reconcile, record, *, verbose=False):
         try:
             return timed_operation(label, call, verbose)
         except Exception as exc:
-            if not transient_api_error(exc):
+            transient = transient_api_error(exc)
+            if not transient and not isinstance(getattr(getattr(exc, "resp", None), "status", None), int):
                 raise
-            details = {"attempt": attempt + 1, "error": api_error_code(exc)}
-            record({"kind": "api_error", **details})
+            fields, codes = recovery_diagnostic(exc)
+            record({"kind": "api_error", "attempt": attempt + 1, **fields})
+            diagnostic = f"試行 {attempt + 1}/{len(API_RETRY_DELAYS_SECONDS) + 1}（{codes}）"
+            details = {"attempt": attempt + 1, "error": fields["error"]}
+            if not transient:
+                # Keep the original exception for the caller's readback and exit status.
+                exc.mutation_details = details
+                exc.mutation_stop = f"{label}: {diagnostic} 自動再試行の対象外です。" + MUTATION_STOP
+                raise
             for after_wait in (False, True):
                 if after_wait:
                     if attempt == len(API_RETRY_DELAYS_SECONDS):
-                        raise DeploymentError(f"{label}: 一時障害の再試行上限に到達。"
-                                              + RECOVERY_STOP) from exc
+                        raise DeploymentError(f"{label}: {diagnostic} 一時障害の再試行上限に到達。"
+                                              + MUTATION_STOP) from exc
                     retry_wait(label, attempt, exc, verbose)
                 try:
                     applied, result = reconcile()
                 except Exception as read_exc:
-                    record({"kind": "reconciliation_failed", **details,
-                            "read_error": api_error_code(read_exc)})
-                    raise DeploymentError(f"{label}: 変更結果が不明、または外部変更を検出。"
-                                          + RECOVERY_STOP) from read_exc
+                    failure = record_reconciliation_failure(record, details, read_exc)
+                    raise DeploymentError(f"{label}: {diagnostic} {failure}"
+                                          "変更結果が不明、または外部変更を検出。"
+                                          + MUTATION_STOP) from read_exc
                 if applied:
                     record({"kind": "reconciled_after_error", **details})
                     print(f"{timestamp_prefix()}{label}: エラー後の実設定照合で反映済みと確認。"
@@ -1455,6 +1493,19 @@ def perform_batched(client, plan, base, target, current, labels, log, batch_size
             time.sleep(READBACK_DELAYS_SECONDS[attempt])
         raise AssertionError("unreachable readback")
 
+    def readback_after_error(exc, record):
+        """Keep the permanent HTTP error as the stop cause if its readback also fails."""
+        try:
+            readback()
+        except Exception as read_exc:
+            if not hasattr(exc, "mutation_stop"):
+                raise
+            failure = record_reconciliation_failure(record, exc.mutation_details, read_exc)
+            if isinstance(read_exc, DeploymentError):
+                # A rejected snapshot is still a validation stop (CLI exit 2).
+                raise DeploymentError(f"{exc.mutation_stop} {failure}実設定の不一致または検証エラーです。") from read_exc
+            exc.mutation_stop += " " + failure
+
     def confirm_checkpoint():
         """Refresh deployment state and persist it as fully readback-confirmed."""
         nonlocal current, labels, adds, removes, since_readback
@@ -1529,9 +1580,9 @@ def perform_batched(client, plan, base, target, current, labels, log, batch_size
                         f"Gmail labels.create {name}", send_label, reconcile_label, record, verbose=verbose)
                     demand(isinstance(result.get("id"), str) and result["id"].strip()
                            and result["id"] not in labels.values(), "作成ラベルIDが不正です")
-                except Exception:
+                except Exception as exc:
                     if not label_recovery_attempted:
-                        readback()
+                        readback_after_error(exc, record)
                     raise
                 labels[name] = result["id"]
                 state["events"].append({"kind": "create_label", "name": name, "id": result["id"]})
@@ -1636,7 +1687,7 @@ def perform_batched(client, plan, base, target, current, labels, log, batch_size
                     # Recovery reads already fail closed. Permanent errors still
                     # need one readback to resolve the write before stopping.
                     if not recovery_attempted:
-                        readback()
+                        readback_after_error(exc, record_single)
                     raise
                 state["events"].append({"kind": "delete_filter" if kind == "remove" else "create_filter",
                                         "step": i + 1, "id": pending["successes"][str(i)],
@@ -2448,6 +2499,9 @@ def main(argv=None):
                 print("STOP: " + (context + ": " if context else "") + str(exc), file=sys.stderr)
                 return 2
             except Exception as exc:
+                if getattr(exc, "mutation_stop", None):
+                    print("STOP: " + exc.mutation_stop, file=sys.stderr)
+                    return 3
                 context = getattr(exc, "message_stop_context", None)
                 print("STOP: " + (context or "予期しないエラーです。途中まで反映された可能性があります。planを再実行せず状態照合してください") + ": " + str(exc), file=sys.stderr)
                 return 3

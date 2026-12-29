@@ -1,7 +1,8 @@
 """Everything here is synthetic, including the HTTP listener on loopback."""
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -415,13 +416,61 @@ class IntegratedTests(unittest.TestCase):
                     patch.object(proposals, "generate", side_effect=drift), \
                     patch.object(worker, "report", wraps=worker.report) as report, \
                     patch.object(schedule, "deliver") as send:
-                self.assertEqual(worker.cycle(lambda: NOW, cache=cache), "retry")
+                stops = []
+                self.assertEqual(worker.cycle(lambda: NOW, cache=cache, on_stop=stops.append), "retry")
+                self.assertEqual(stops, ["DELETE_RESULTS_CHANGED"])
                 self.assertEqual(report.call_args.args[2]["delete_matches"], 0)
                 self.assertEqual(len(report.call_args.args[3]), 2)
                 self.assertEqual(sum(r.get("q") == query for r in api.requests), 2)
                 send.assert_not_called()
                 self.assertEqual(cache, {})
                 self.assertIsNone(schedule.status(root, MONDAY).attempt_id)
+
+    def test_daemon_reports_only_fixed_codes_once_per_failed_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            live.d.save_json(root / "schedule.json", CONFIG)
+            times = iter([NOW, NOW, NOW, NOW + timedelta(seconds=100)])
+            out, err = StringIO(), StringIO()
+            original = worker.cycle
+
+            def cycle(**kwargs):
+                now = next(times)
+                return original(lambda: now, **kwargs)
+
+            def change(*args):
+                print("synthetic-private-output")
+                raise live.ConsistencyError(live.Check.HISTORY)
+
+            with patch.multiple(worker, STATE=root, SETTINGS=root), \
+                    patch.dict(os.environ, AUDIT_ENABLED="true"), \
+                    patch.object(worker, "read_bot_token", return_value="synthetic"), \
+                    patch.object(worker, "run_audit", side_effect=change) as audit, \
+                    patch.object(worker, "cycle", side_effect=cycle), \
+                    patch.object(schedule, "deliver") as send, \
+                    patch("time.sleep", side_effect=[None, None, None, StopIteration]), \
+                    patch("logging.disable"), patch("os.umask"), redirect_stdout(out), redirect_stderr(err):
+                with self.assertRaises(StopIteration):
+                    worker.main([])
+            self.assertEqual(audit.call_count, 2)
+            self.assertEqual(err.getvalue().splitlines(), ["weekly audit stopped HISTORY_CHANGED"] * 2)
+            self.assertNotIn("synthetic", out.getvalue())
+            self.assertNotIn("HISTORY", (root / f"{MONDAY}.json").read_text())
+            send.assert_not_called()
+
+    def test_settings_changed_before_cache_or_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stops, cache = [], {}
+            with patch.multiple(worker, STATE=root, SETTINGS=root), \
+                    patch.object(worker, "settings", side_effect=[CONFIG, dict(CONFIG, min_occurrences=3)]), \
+                    patch.object(worker, "read_bot_token", return_value="synthetic"), \
+                    patch.object(worker, "run_audit", return_value="aggregate"), \
+                    patch.object(schedule, "deliver") as send:
+                self.assertEqual(worker.cycle(lambda: NOW, cache=cache, on_stop=stops.append), "retry")
+            self.assertEqual(stops, ["SETTINGS_CHANGED"])
+            self.assertEqual(cache, {})
+            send.assert_not_called()
 
     def test_missing_secret_never_uses_old_settings_token(self):
         with tempfile.TemporaryDirectory() as tmp:

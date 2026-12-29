@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import redirect_stderr, redirect_stdout
+from enum import Enum
 from itertools import islice
 import json
 import logging
@@ -18,6 +19,33 @@ import gmail_message_reclassifier as messages
 from scripts import weekly_audit as audit
 
 
+class Check(Enum):
+    FILTERS = "現行フィルタ"
+    DELETE_RESULTS = "Delete条件の検索結果"
+    LABELS = "ラベル定義"
+    HISTORY = "履歴位置"
+    MASTER = "Master"
+    PLAN = "配備記録"
+    SETTINGS = "監査設定"
+
+
+class ConsistencyError(d.DeploymentError):
+    """Only the fixed code may leave the audit's private output context."""
+    def __init__(self, check: Check, *, failed=False):
+        check = Check(check)
+        self.code = check.name + ("_CHECK_FAILED" if failed else "_CHANGED")
+        super().__init__(check.value + ("を照合できません" if failed else "が変わりました"))
+
+
+def recheck(check, matches):
+    try:
+        unchanged = matches()
+    except Exception:
+        raise ConsistencyError(check, failed=True) from None
+    if not unchanged:
+        raise ConsistencyError(check)
+
+
 def reader(token):
     from google.oauth2.credentials import Credentials
     from googleapiclient.discovery import build
@@ -28,12 +56,11 @@ def reader(token):
     return messages.Gmail(build("gmail", "v1", credentials=credentials, cache_discovery=False))
 
 
-def verify(api, labels, rules):
+def filters_match(api, labels, rules):
     request = api.client.users().settings().filters().list(userId="me")
     live = api.read("filters.list", request).get("filter", [])
     names = {lid: row["name"] for lid, row in labels.items() if row["type"] == "user"}
-    d.demand(d.counter([d.live_as_template(row, names) for row in live]) == d.counter(rules),
-             "現行フィルタとMasterが一致しません")
+    return d.counter([d.live_as_template(row, names) for row in live]) == d.counter(rules)
 
 
 def preflight(api, master, plan, account):
@@ -46,7 +73,7 @@ def preflight(api, master, plan, account):
     d.demand(profile["emailAddress"].lower() == account.lower() and profile["historyId"].isdigit(),
              "アカウントまたは履歴が不正です")
     labels = api.labels()
-    verify(api, labels, rules)
+    d.demand(filters_match(api, labels, rules), "現行フィルタとMasterが一致しません")
     return digest, rules, profile["historyId"], labels
 
 
@@ -113,15 +140,16 @@ def collect(api, master, plan, account, trash_window, inbox_windows, *, analyze=
                                         read_sets=read_sets)
     snapshot["master_sha256"] = digest
     result = analyze(snapshot, rules) if analyze else (snapshot, rules)
-    verify(api, labels, rules)
+    recheck(Check.FILTERS, lambda: filters_match(api, labels, rules))
     # Relative dates can drift during proposal searches without a history event.
     # Compare the full sets, including matches outside the snapshot.
     if mutable:
-        d.demand(indexed(api, list(mutable), read_sets) == mutable,
-                 "取得中にDelete条件の検索結果が変わりました")
-    d.demand(api.labels() == labels and api.history_start() == start
-             and d.file_hash(master) == digest and d.file_hash(plan) == plan_hash,
-             "取得中にラベル定義・履歴・Master・配備記録が変わりました")
+        recheck(Check.DELETE_RESULTS, lambda: indexed(api, list(mutable), read_sets) == mutable)
+    # Preserve short-circuit order. A changed cursor alone cannot identify the event.
+    recheck(Check.LABELS, lambda: api.labels() == labels)
+    recheck(Check.HISTORY, lambda: api.history_start() == start)
+    recheck(Check.MASTER, lambda: d.file_hash(master) == digest)
+    recheck(Check.PLAN, lambda: d.file_hash(plan) == plan_hash)
     return result
 
 
@@ -183,6 +211,9 @@ def main(argv=None):
             periods = [window(*pair) for pair in args.inbox_window]
             snapshot, rules = collect(reader(args.token), args.master, args.plan, account, trash, periods)
             result = counts(snapshot, rules, protected)
+    except ConsistencyError as exc:
+        print("監査停止", exc.code, file=sys.stderr)
+        return 1
     except Exception:
         print("監査を停止しました。入力・認証・現行フィルタ・取得中の変更を確認してください。", file=sys.stderr)
         return 1

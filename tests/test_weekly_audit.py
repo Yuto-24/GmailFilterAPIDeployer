@@ -283,6 +283,40 @@ class WeeklyAuditTests(unittest.TestCase):
             self.generate()
         self.assertEqual((self.out / "candidate.xml").read_text(), "prior")
 
+    def test_empty_proposals_publish_only_the_report(self):
+        self.proposals = []
+        report = self.generate()
+        self.assertEqual(report, audit.load(self.out / "report.json"))
+        self.assertNotIn("validation", report)
+        self.assertFalse((self.out / "candidate.xml").exists())
+
+    def test_cli_does_not_log_private_conditions_or_paths(self):
+        private = "private@example.invalid"
+        proposals = self.root / "proposals.json"
+        self.proposals[0]["properties"]["from"] = "{" + private + "}"
+        d.save_json(proposals, self.proposals)
+        command = [sys.executable, str(audit.__file__), "--master", str(self.master),
+                   "--snapshot", str(FIXTURES / "snapshot.json"), "--output", str(self.root / private)]
+        failed = subprocess.run(command + ["--proposals", str(proposals)], cwd=self.root,
+                                capture_output=True, text=True)
+        self.assertEqual(failed.returncode, 1)
+        self.assertNotIn(private, failed.stdout + failed.stderr)
+        self.assertFalse((self.root / private).exists())
+        success = subprocess.run(command, cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(success.returncode, 0)
+        self.assertNotIn(private, success.stdout + success.stderr)
+        self.assertTrue((self.root / private / "report.json").exists())
+
+    def test_cli_argument_error_does_not_echo_private_paths(self):
+        private = "private@example.invalid"
+        proc = subprocess.run([sys.executable, str(audit.__file__), "--master", str(self.master),
+                               "--snapshot", str(FIXTURES / "snapshot.json"), "--output", str(self.out),
+                               "--proposlas", str(self.root / private / "input.json")],
+                              cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn(private, proc.stdout + proc.stderr)
+        self.assertFalse(self.out.exists())
+
     def test_offline_entry_point_without_proposals(self):
         proc = subprocess.run([sys.executable, str(audit.__file__), "--master", str(self.master),
                                "--snapshot", str(FIXTURES / "snapshot.json"), "--output", str(self.out)],

@@ -28,3 +28,7 @@ For the shared Slack secret, keep the Docker context via `DOCKER_CONFIG`, isolat
 At `ca11d2d` the disabled worker still mounted the entire input directory. Run Compose from a disposable copy with decoy sibling files and exercise the default `./local` path. Check actual file mount points and reject a directory substituted for the Master. Recreate the worker after an atomic host file replacement because a single-file bind can retain the old inode.
 
 The [recovery tests](../../../tests/test_audit_worker.py) also reproduce two identical reports from independent histories and two lost acknowledgements in the same week. A lock serializes recovery commands but the operator checks Slack outside the lock. Save the audit and attempt IDs before sending and compare both under the lock when applying that earlier decision.
+
+## Offline audit CLI output (Issue #39)
+
+At `54ea39d`, a rejected sender expression appeared in the offline audit error, and an unknown option echoed the supplied path before the audit ran. Check both paths with synthetic markers in [the offline CLI tests](../../../tests/test_weekly_audit.py). Keep raw exceptions and argument values out of stdout and stderr, including successful output paths. The CLI keeps exit 2 for argument errors and 1 for failed audits. The [offline report and candidate](../../weekly-audit.md) still require private storage.

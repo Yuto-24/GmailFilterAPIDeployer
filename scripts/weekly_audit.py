@@ -258,20 +258,26 @@ def run(master, snapshot_path, output, protected, proposal_path=None):
     output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as tmp:
         candidate = Path(tmp) / "candidate.xml"
-        if proposal_path:
+        if additions:
             report["validation"] = write_candidate(master, candidate, rules, additions)
         d.demand(d.file_hash(master) == digest, "検証中にMasterが変わりました")
         d.save_json(Path(tmp) / "report.json", report)
         output.mkdir(mode=0o700)
         (Path(tmp) / "report.json").rename(output / "report.json")
-        if proposal_path:
+        if additions:
             candidate.chmod(0o600)
             candidate.rename(output / candidate.name)
     return report
 
 
+class AuditParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse includes unrecognized arguments verbatim, even private paths.
+        super().error("引数を確認してください。")
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="週次監査（オフライン専用）")
+    parser = AuditParser(prog="weekly_audit.py", description="週次監査（オフライン専用）")
     parser.add_argument("--master", required=True, type=Path)
     parser.add_argument("--snapshot", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path, help="local外の新規ディレクトリ")
@@ -280,10 +286,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         report = run(args.master, args.snapshot, args.output, strings(args.protected_type), args.proposals)
-    except (d.DeploymentError, OSError, ValueError, TypeError, KeyError, ET.ParseError) as exc:
-        print(f"監査を停止しました: {exc}", file=sys.stderr)
+    except Exception:
+        # Compiler errors can include raw search conditions and file paths.
+        print("監査を停止しました。入力と出力先を確認してください。", file=sys.stderr)
         return 1
-    print(f"監査完了 {report['messages']}件  {args.output / 'report.json'}")
+    print(f"監査完了 {report['messages']}件")
     return 0
 
 

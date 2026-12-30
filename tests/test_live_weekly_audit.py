@@ -91,8 +91,9 @@ class LiveTests(unittest.TestCase):
             return search(query, label_id=label_id)
 
         self.api.ids.side_effect = drift
-        with self.assertRaisesRegex(d.DeploymentError, "検索結果"):
-            self.collect()
+        code, out, err = self.run_cli()
+        self.assertEqual((code, out, err.strip()), (1, "", "監査停止 DELETE_RESULTS_CHANGED"))
+        self.api.history_start.assert_not_called()
 
     def test_negative_only_rule_uses_all_mail(self):
         self.hits[None, None] = ["archive", "excluded"]
@@ -140,7 +141,9 @@ class LiveTests(unittest.TestCase):
 
     def test_discard_changed_history_labels_rules_or_files(self):
         labels = self.api.labels.return_value
-        for change in ("history", "labels", "filter", "plan", "master"):
+        for change, expected in (("history", "HISTORY_CHANGED"), ("labels", "LABELS_CHANGED"),
+                                 ("filter", "FILTERS_CHANGED"), ("plan", "PLAN_CHANGED"),
+                                 ("master", "MASTER_CHANGED")):
             with self.subTest(change=change):
                 def alter(*args, **kwargs):
                     if change == "history":
@@ -155,8 +158,9 @@ class LiveTests(unittest.TestCase):
                     return {}, {}
 
                 with patch.object(live, "capture_samples", side_effect=alter), \
-                        patch.object(self, "live", deepcopy(self.live)), self.assertRaises(d.DeploymentError):
-                    self.collect()
+                        patch.object(self, "live", deepcopy(self.live)):
+                    code, out, err = self.run_cli()
+                    self.assertEqual((code, out, err.strip()), (1, "", "監査停止 " + expected))
                 self.api.labels.return_value = labels
                 self.api.history_start.return_value = "42"
 
@@ -166,6 +170,41 @@ class LiveTests(unittest.TestCase):
                 patch.object(live, "reader", return_value=self.api), redirect_stdout(out), redirect_stderr(err):
             code = live.main(self.args)
         return code, out.getvalue(), err.getvalue()
+
+    def test_arrival_and_other_history_changes_are_indistinguishable(self):
+        # The existing profile read supplies only a cursor, never the event type.
+        for arrival in (False, True):
+            with self.subTest(arrival=arrival):
+                def advance():
+                    if arrival:
+                        self.normal.insert(0, "synthetic-new-message")
+                    return "43"
+
+                self.api.history_start.side_effect = advance
+                code, out, err = self.run_cli()
+                self.assertEqual((code, out, err.strip()), (1, "", "監査停止 HISTORY_CHANGED"))
+                self.api.changes.assert_not_called()
+                self.api.history_start.assert_called_once_with()
+                self.api.history_start.reset_mock()
+
+    def test_failed_check_is_not_a_change_and_never_echoes_exception(self):
+        self.api.history_start.side_effect = d.DeploymentError("secret HISTORY_CHANGED")
+        code, out, err = self.run_cli()
+        self.assertEqual((code, out, err.strip()), (1, "", "監査停止 HISTORY_CHECK_FAILED"))
+
+    def test_unknown_label_in_final_filter_is_not_logged(self):
+        changed = deepcopy(self.live)
+        changed["filter"][0]["action"]["addLabelIds"] = ["private-label"]
+        self.api.read.side_effect = [self.profile, self.live, changed]
+        code, out, err = self.run_cli()
+        self.assertEqual((code, out, err.strip()), (1, "", "監査停止 FILTERS_CHECK_FAILED"))
+        self.api.history_start.assert_not_called()
+
+    def test_label_drift_stops_before_history_read(self):
+        self.api.labels.side_effect = [self.api.labels.return_value, {}]
+        code, out, err = self.run_cli()
+        self.assertEqual((code, out, err.strip()), (1, "", "監査停止 LABELS_CHANGED"))
+        self.api.history_start.assert_not_called()
 
     def test_sample_label_mismatch_stops_before_output(self):
         self.hits[None, "SPAM"] = [self.normal[0]]

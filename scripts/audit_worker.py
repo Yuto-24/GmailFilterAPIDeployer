@@ -155,7 +155,7 @@ def settings(path):
     return config
 
 
-def cycle(clock=lambda: datetime.now(schedule.JST), *, cache=None):
+def cycle(clock=lambda: datetime.now(schedule.JST), *, cache=None, on_stop=None):
     path = SETTINGS / "schedule.json"
     config = settings(path)
     if cache is None:
@@ -166,8 +166,13 @@ def cycle(clock=lambda: datetime.now(schedule.JST), *, cache=None):
         token = read_bot_token(BOT_TOKEN)
         if cache.get("week") != week or cache.get("config") != config:
             cache.clear()
-            text = run_audit(config, week, now)
-            d.demand(settings(path) == config, "設定が変更されました")
+            try:
+                text = run_audit(config, week, now)
+                live.recheck(live.Check.SETTINGS, lambda: settings(path) == config)
+            except live.ConsistencyError as exc:
+                if on_stop is not None:
+                    on_stop(exc.code)
+                raise
             cache.update(week=week, config=config, text=text)
         return cache["text"]
 
@@ -199,11 +204,14 @@ def main(argv=None):
     previous = None
     cache = {}
     while True:
+        stops = []
         try:
             with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
-                phase = cycle(cache=cache)
+                phase = cycle(cache=cache, on_stop=stops.append)
         except Exception:
             phase = "settings-or-state-error"
+        for code in stops:
+            print("weekly audit stopped", code, file=sys.stderr, flush=True)
         if phase != previous:
             print("weekly audit", phase, flush=True)
             previous = phase
